@@ -2,6 +2,7 @@ mod app;
 mod app_metadata;
 mod assets;
 mod config;
+mod danmaku;
 mod effects;
 pub mod emby;
 mod home;

@@ -25,6 +25,7 @@ use tiny_playback::{
 
 mod backend_events;
 mod controls;
+mod danmaku;
 mod diagnostics;
 mod episodes;
 mod fullscreen;
@@ -132,6 +133,9 @@ pub struct PlaybackPage {
     report_effects: reporting::ReportingEffects,
     queue_effects: queue::QueueEffects,
     gamepad: gamepad::PlaybackGamepad,
+    danmaku: crate::danmaku::DanmakuState,
+    danmaku_request: crate::effects::RequestSlot,
+    danmaku_effects: crate::effects::EffectHandle<gpui::Task<()>>,
     subtitle_scale: f32,
 }
 

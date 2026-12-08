@@ -17,6 +17,7 @@ pub(crate) fn settings_snapshot(
         app_language: AppLanguage::default(),
         track_languages: PlaybackLanguagePreferences::get(cx),
         subtitle_appearance: Default::default(),
+        danmaku: Default::default(),
     }
 }
 

@@ -71,6 +71,11 @@ impl Render for PlaybackPage {
         }) {
             window.request_animation_frame();
         }
+        // Danmaku advance with the playback clock, so they need their own frame
+        // requests whenever the backend presenter is not already animating.
+        if self.danmaku_animating(cx) {
+            window.request_animation_frame();
+        }
 
         div()
             .key_context("PlaybackPage")
@@ -88,7 +93,8 @@ impl Render for PlaybackPage {
                 div()
                     .when_some(current_video_frame, |this, frame| this.child(frame))
                     .child(viewport_observer)
-                    .child(self.render_subtitle_overlay(cx)),
+                    .child(self.render_subtitle_overlay(cx))
+                    .child(self.render_danmaku_overlay(cx)),
             ))
             .when_some(status, |this, status| {
                 this.child(render_playback_status(status, cx))

@@ -1,4 +1,5 @@
 //! Settings-specific selectors and layout.
+use crate::danmaku::{DanmakuArea, DanmakuFontScale, DanmakuOpacity, DanmakuSpeed};
 use crate::media::{SubtitleBackground, SubtitleOutline, SubtitleTextColor, TrackLanguage};
 use crate::ui::{
     dropdown::{DropdownState, selector_row},
@@ -186,6 +187,129 @@ pub(crate) fn subtitle_background_selector(
         selected,
         on_select,
     )
+}
+
+pub(crate) const DANMAKU_ENABLED_LABEL: &str = "启用弹幕";
+pub(crate) const DANMAKU_ENABLED_DESCRIPTION: &str =
+    "播放时从弹幕服务按标题匹配并叠加弹幕；关闭后不再请求网络。";
+pub(crate) const DANMAKU_ENDPOINT_LABEL: &str = "弹幕服务地址";
+pub(crate) const DANMAKU_ENDPOINT_DESCRIPTION: &str =
+    "danmu_api 服务的基础地址，例如 http://127.0.0.1:9321。留空则使用默认值。";
+pub(crate) const DANMAKU_TOKEN_LABEL: &str = "弹幕服务 Token";
+pub(crate) const DANMAKU_TOKEN_DESCRIPTION: &str =
+    "服务启用访问令牌时填写；留空表示服务未设置令牌。";
+pub(crate) const DANMAKU_OPACITY_LABEL: &str = "弹幕不透明度";
+pub(crate) const DANMAKU_OPACITY_DESCRIPTION: &str = "调整弹幕文字的不透明度，避免遮挡画面细节。";
+pub(crate) const DANMAKU_SPEED_LABEL: &str = "弹幕速度";
+pub(crate) const DANMAKU_SPEED_DESCRIPTION: &str =
+    "控制滚动弹幕从右侧进入、移动到左侧消失所需的时间。";
+pub(crate) const DANMAKU_FONT_SCALE_LABEL: &str = "弹幕字号";
+pub(crate) const DANMAKU_FONT_SCALE_DESCRIPTION: &str =
+    "按比例缩放弹幕文字大小，同时受播放窗口高度限制。";
+pub(crate) const DANMAKU_AREA_LABEL: &str = "弹幕区域";
+pub(crate) const DANMAKU_AREA_DESCRIPTION: &str =
+    "选择全屏时也绘制顶部与底部固定弹幕，或只显示滚动弹幕。";
+
+pub(crate) fn danmaku_opacity_selector(
+    state: Entity<DropdownState>,
+    selected: DanmakuOpacity,
+    on_select: impl Fn(DanmakuOpacity, &mut App) + 'static,
+) -> impl IntoElement {
+    selector_row(
+        ("danmaku-opacity-dropdown", DANMAKU_OPACITY_LABEL),
+        state,
+        DanmakuOpacity::ALL.map(|opacity| (opacity.id(), opacity.name(), opacity)),
+        selected,
+        on_select,
+    )
+}
+
+pub(crate) fn danmaku_speed_selector(
+    state: Entity<DropdownState>,
+    selected: DanmakuSpeed,
+    on_select: impl Fn(DanmakuSpeed, &mut App) + 'static,
+) -> impl IntoElement {
+    selector_row(
+        ("danmaku-speed-dropdown", DANMAKU_SPEED_LABEL),
+        state,
+        DanmakuSpeed::ALL.map(|speed| (speed.id(), speed.name(), speed)),
+        selected,
+        on_select,
+    )
+}
+
+pub(crate) fn danmaku_font_scale_selector(
+    state: Entity<DropdownState>,
+    selected: DanmakuFontScale,
+    on_select: impl Fn(DanmakuFontScale, &mut App) + 'static,
+) -> impl IntoElement {
+    selector_row(
+        ("danmaku-scale-dropdown", DANMAKU_FONT_SCALE_LABEL),
+        state,
+        DanmakuFontScale::ALL.map(|scale| (scale.id(), scale.name(), scale)),
+        selected,
+        on_select,
+    )
+}
+
+pub(crate) fn danmaku_area_selector(
+    state: Entity<DropdownState>,
+    selected: DanmakuArea,
+    on_select: impl Fn(DanmakuArea, &mut App) + 'static,
+) -> impl IntoElement {
+    selector_row(
+        ("danmaku-area-dropdown", DANMAKU_AREA_LABEL),
+        state,
+        DanmakuArea::ALL.map(|area| (area.id(), area.name(), area)),
+        selected,
+        on_select,
+    )
+}
+
+pub(crate) fn danmaku_text_input<T: 'static>(
+    placeholder: &'static str,
+    value: &str,
+    max_chars: usize,
+    on_change: impl Fn(&mut T, String, &mut Context<T>) + 'static,
+    cx: &mut Context<T>,
+) -> Entity<Editor> {
+    let input = cx.new(|cx| {
+        Editor::new(placeholder, cx)
+            .default_value(value.to_string())
+            .borderless()
+            .compact()
+            .height(px(26.0))
+            .max_chars(max_chars)
+    });
+    cx.subscribe(&input, move |this, input, event, cx| {
+        if matches!(event, EditorEvent::Changed) {
+            on_change(this, input.read(cx).value().to_string(), cx);
+        }
+    })
+    .detach();
+    input
+}
+
+pub(crate) fn danmaku_text_control(
+    id: &'static str,
+    input: Entity<Editor>,
+    width: f32,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = theme::get(cx);
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .flex()
+        .items_center()
+        .h(px(32.0))
+        .w(px(width))
+        .px_2()
+        .rounded(radius::INPUT)
+        .border_1()
+        .border_color(theme.window_border)
+        .bg(theme.editor_background)
+        .child(input)
 }
 
 pub(crate) fn hardware_decode_selector(

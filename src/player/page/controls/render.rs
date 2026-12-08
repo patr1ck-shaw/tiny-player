@@ -34,6 +34,12 @@ impl PlaybackPage {
                     self.session.source_view().playback_audio_info.as_ref(),
                     self.session.controls_view().volume.level,
                 ),
+                Some(playback_danmaku_detail_section(
+                    &crate::danmaku::DanmakuSettings::get(cx),
+                    self.danmaku.track(),
+                    self.danmaku.is_loading(),
+                    self.danmaku.error(),
+                )),
             ],
             &self.presentation.info_overlay_scroll_handle,
             window,

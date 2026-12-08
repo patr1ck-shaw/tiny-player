@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::{
     app_metadata,
+    danmaku::DanmakuSettings,
     media::{ItemSortPreferences, PlaybackLanguagePreferences, SubtitleStyle},
     search_history::SearchHistory,
     server::CachedServer,
@@ -44,6 +45,8 @@ pub struct ServerCache {
     #[serde(default)]
     pub subtitle_style: SubtitleStyle,
     #[serde(default)]
+    pub danmaku: DanmakuSettings,
+    #[serde(default)]
     pub playback_debug_log: bool,
 }
 
@@ -69,6 +72,7 @@ impl ServerCache {
             search_history: SearchHistory::default(),
             items_sort: ItemSortPreferences::default(),
             subtitle_style: SubtitleStyle::default(),
+            danmaku: DanmakuSettings::default(),
             playback_debug_log: false,
         }
     }

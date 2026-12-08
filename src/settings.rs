@@ -32,6 +32,7 @@ impl SettingsPersistenceAdapter {
         config.subtitle_style = config
             .subtitle_style
             .with_appearance(snapshot.subtitle_appearance);
+        config.danmaku = snapshot.danmaku;
         config.playback_debug_log = snapshot.playback_debug_log;
     }
 }

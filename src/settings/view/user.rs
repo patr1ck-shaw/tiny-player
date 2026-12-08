@@ -1,13 +1,20 @@
 //! User-facing preferences. Advanced cache tuning stays in the development dialog.
 use super::controls::{
-    PLAYBACK_DEBUG_LOG_DESCRIPTION, PLAYBACK_DEBUG_LOG_LABEL, SUBTITLE_BACKGROUND_DESCRIPTION,
-    SUBTITLE_BACKGROUND_LABEL, SUBTITLE_OUTLINE_DESCRIPTION, SUBTITLE_OUTLINE_LABEL,
-    SUBTITLE_SCALE_DESCRIPTION, SUBTITLE_SCALE_LABEL, SUBTITLE_TEXT_COLOR_DESCRIPTION,
-    SUBTITLE_TEXT_COLOR_LABEL, USER_HARDWARE_DECODE_DESCRIPTION, app_language_selector,
-    disk_cache_capacity_control, disk_cache_capacity_input, hardware_decode_selector,
-    playback_log_location, settings_category_button, settings_sidebar,
-    subtitle_background_selector, subtitle_outline_selector, subtitle_scale_selector,
-    subtitle_text_color_selector, track_language_selector,
+    DANMAKU_AREA_DESCRIPTION, DANMAKU_AREA_LABEL, DANMAKU_ENABLED_DESCRIPTION,
+    DANMAKU_ENABLED_LABEL, DANMAKU_ENDPOINT_DESCRIPTION, DANMAKU_ENDPOINT_LABEL,
+    DANMAKU_FONT_SCALE_DESCRIPTION, DANMAKU_FONT_SCALE_LABEL, DANMAKU_OPACITY_DESCRIPTION,
+    DANMAKU_OPACITY_LABEL, DANMAKU_SPEED_DESCRIPTION, DANMAKU_SPEED_LABEL,
+    DANMAKU_TOKEN_DESCRIPTION, DANMAKU_TOKEN_LABEL, PLAYBACK_DEBUG_LOG_DESCRIPTION,
+    PLAYBACK_DEBUG_LOG_LABEL, SUBTITLE_BACKGROUND_DESCRIPTION, SUBTITLE_BACKGROUND_LABEL,
+    SUBTITLE_OUTLINE_DESCRIPTION, SUBTITLE_OUTLINE_LABEL, SUBTITLE_SCALE_DESCRIPTION,
+    SUBTITLE_SCALE_LABEL, SUBTITLE_TEXT_COLOR_DESCRIPTION, SUBTITLE_TEXT_COLOR_LABEL,
+    USER_HARDWARE_DECODE_DESCRIPTION, app_language_selector, danmaku_area_selector,
+    danmaku_font_scale_selector, danmaku_opacity_selector, danmaku_speed_selector,
+    danmaku_text_control, danmaku_text_input, disk_cache_capacity_control,
+    disk_cache_capacity_input, hardware_decode_selector, playback_log_location,
+    settings_category_button, settings_sidebar, subtitle_background_selector,
+    subtitle_outline_selector, subtitle_scale_selector, subtitle_text_color_selector,
+    track_language_selector,
 };
 use super::dialog::SettingsChanged;
 use crate::ui::{
@@ -28,6 +35,7 @@ use gpui::{
 
 use crate::{
     app::window_corner_radii,
+    danmaku::{DanmakuArea, DanmakuFontScale, DanmakuOpacity, DanmakuSpeed},
     media::{SubtitleBackground, SubtitleOutline, SubtitleTextColor, TrackLanguage},
     theme::{self, ColorTheme},
 };
@@ -43,6 +51,8 @@ pub(crate) struct UserSettingsDialogState {
     controller: SettingsController,
     dropdown: Entity<DropdownState>,
     disk_cache_gib: Entity<Editor>,
+    danmaku_endpoint: Entity<Editor>,
+    danmaku_token: Entity<Editor>,
     scroll_handle: ScrollHandle,
 }
 
@@ -51,10 +61,25 @@ impl EventEmitter<SettingsChanged> for UserSettingsDialogState {}
 impl UserSettingsDialogState {
     pub(crate) fn new(snapshot: SettingsSnapshot, cx: &mut Context<Self>) -> Self {
         let config = snapshot.playback.clone().normalized();
+        let danmaku = snapshot.danmaku.clone().normalized();
         cx.on_release(|dialog, _| {
             dialog.controller.dispatch(SettingsIntent::Close);
         })
         .detach();
+        let danmaku_endpoint = danmaku_text_input(
+            "http://127.0.0.1:9321",
+            &danmaku.api_base,
+            256,
+            |this, input, cx| this.dispatch(SettingsIntent::DanmakuEndpoint(input), cx),
+            cx,
+        );
+        let danmaku_token = danmaku_text_input(
+            "访问令牌（可为空）",
+            &danmaku.api_token,
+            128,
+            |this, input, cx| this.dispatch(SettingsIntent::DanmakuToken(input), cx),
+            cx,
+        );
         Self {
             controller: SettingsController::from_snapshot(snapshot, SettingsMode::User),
             disk_cache_gib: disk_cache_capacity_input(
@@ -70,6 +95,8 @@ impl UserSettingsDialogState {
                 },
                 cx,
             ),
+            danmaku_endpoint,
+            danmaku_token,
             dropdown: cx.new(DropdownState::new),
             scroll_handle: ScrollHandle::new(),
         }
@@ -113,6 +140,9 @@ impl UserSettingsDialogState {
         if let Some(appearance) = change.subtitle_appearance {
             appearance.apply_appearance(cx);
         }
+        if let Some(danmaku) = change.danmaku {
+            danmaku.apply(cx);
+        }
         if change.persist {
             cx.emit(SettingsChanged);
         }
@@ -155,6 +185,27 @@ impl UserSettingsDialogState {
         self.dispatch(SettingsIntent::Toggle(ToggleSetting::DiskCache), cx);
     }
 
+    fn select_danmaku_opacity(&mut self, opacity: DanmakuOpacity, cx: &mut Context<Self>) {
+        self.dispatch(SettingsIntent::DanmakuOpacity(opacity), cx);
+    }
+
+    fn select_danmaku_speed(&mut self, speed: DanmakuSpeed, cx: &mut Context<Self>) {
+        self.dispatch(SettingsIntent::DanmakuSpeed(speed), cx);
+    }
+
+    fn select_danmaku_font_scale(&mut self, scale: DanmakuFontScale, cx: &mut Context<Self>) {
+        self.dispatch(SettingsIntent::DanmakuFontScale(scale), cx);
+    }
+
+    fn select_danmaku_area(&mut self, area: DanmakuArea, cx: &mut Context<Self>) {
+        self.dispatch(SettingsIntent::DanmakuArea(area), cx);
+    }
+
+    fn toggle_danmaku(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.controller.view_model().danmaku.enabled;
+        self.dispatch(SettingsIntent::DanmakuEnabled(!enabled), cx);
+    }
+
     fn language_control(&self, audio: bool, cx: &Context<Self>) -> impl IntoElement {
         let dialog = cx.entity();
         track_language_selector(
@@ -188,7 +239,13 @@ impl UserSettingsDialogState {
         let outline_dialog = cx.entity();
         let background_dialog = cx.entity();
         let logging_dialog = cx.entity();
+        let danmaku_dialog = cx.entity();
+        let danmaku_opacity_dialog = cx.entity();
+        let danmaku_speed_dialog = cx.entity();
+        let danmaku_scale_dialog = cx.entity();
+        let danmaku_area_dialog = cx.entity();
         let logging_enabled = self.controller.view_model().playback_debug_log;
+        let danmaku_enabled = self.controller.view_model().danmaku.enabled;
         let content = div().flex().flex_col().min_w_0().pb_6().child(
             div()
                 .mt_2()
@@ -339,6 +396,113 @@ impl UserSettingsDialogState {
                                 move |background, cx| {
                                     background_dialog.update(cx, |dialog, cx| {
                                         dialog.select_subtitle_background(background, cx)
+                                    })
+                                },
+                            ),
+                            cx,
+                        )),
+                ),
+            SettingsCategory::Danmaku => content
+                .child(
+                    section("弹幕服务", cx)
+                        .child(setting_row(
+                            "user-setting-danmaku-enabled",
+                            DANMAKU_ENABLED_LABEL,
+                            DANMAKU_ENABLED_DESCRIPTION,
+                            toggle_switch(
+                                DANMAKU_ENABLED_LABEL,
+                                danmaku_enabled,
+                                move |cx| {
+                                    danmaku_dialog
+                                        .update(cx, |dialog, cx| dialog.toggle_danmaku(cx))
+                                },
+                                cx,
+                            ),
+                            cx,
+                        ))
+                        .child(setting_row(
+                            "user-setting-danmaku-endpoint",
+                            DANMAKU_ENDPOINT_LABEL,
+                            DANMAKU_ENDPOINT_DESCRIPTION,
+                            danmaku_text_control(
+                                "danmaku-endpoint-input",
+                                self.danmaku_endpoint.clone(),
+                                320.0,
+                                cx,
+                            ),
+                            cx,
+                        ))
+                        .child(setting_row(
+                            "user-setting-danmaku-token",
+                            DANMAKU_TOKEN_LABEL,
+                            DANMAKU_TOKEN_DESCRIPTION,
+                            danmaku_text_control(
+                                "danmaku-token-input",
+                                self.danmaku_token.clone(),
+                                200.0,
+                                cx,
+                            ),
+                            cx,
+                        )),
+                )
+                .child(
+                    section("显示样式", cx)
+                        .mt_5()
+                        .child(setting_row(
+                            "user-setting-danmaku-opacity",
+                            DANMAKU_OPACITY_LABEL,
+                            DANMAKU_OPACITY_DESCRIPTION,
+                            danmaku_opacity_selector(
+                                self.dropdown.clone(),
+                                self.controller.view_model().danmaku.opacity,
+                                move |opacity, cx| {
+                                    danmaku_opacity_dialog.update(cx, |dialog, cx| {
+                                        dialog.select_danmaku_opacity(opacity, cx)
+                                    })
+                                },
+                            ),
+                            cx,
+                        ))
+                        .child(setting_row(
+                            "user-setting-danmaku-speed",
+                            DANMAKU_SPEED_LABEL,
+                            DANMAKU_SPEED_DESCRIPTION,
+                            danmaku_speed_selector(
+                                self.dropdown.clone(),
+                                self.controller.view_model().danmaku.speed,
+                                move |speed, cx| {
+                                    danmaku_speed_dialog.update(cx, |dialog, cx| {
+                                        dialog.select_danmaku_speed(speed, cx)
+                                    })
+                                },
+                            ),
+                            cx,
+                        ))
+                        .child(setting_row(
+                            "user-setting-danmaku-scale",
+                            DANMAKU_FONT_SCALE_LABEL,
+                            DANMAKU_FONT_SCALE_DESCRIPTION,
+                            danmaku_font_scale_selector(
+                                self.dropdown.clone(),
+                                self.controller.view_model().danmaku.font_scale,
+                                move |scale, cx| {
+                                    danmaku_scale_dialog.update(cx, |dialog, cx| {
+                                        dialog.select_danmaku_font_scale(scale, cx)
+                                    })
+                                },
+                            ),
+                            cx,
+                        ))
+                        .child(setting_row(
+                            "user-setting-danmaku-area",
+                            DANMAKU_AREA_LABEL,
+                            DANMAKU_AREA_DESCRIPTION,
+                            danmaku_area_selector(
+                                self.dropdown.clone(),
+                                self.controller.view_model().danmaku.area,
+                                move |area, cx| {
+                                    danmaku_area_dialog.update(cx, |dialog, cx| {
+                                        dialog.select_danmaku_area(area, cx)
                                     })
                                 },
                             ),

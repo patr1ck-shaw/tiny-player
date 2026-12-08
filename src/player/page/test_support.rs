@@ -59,6 +59,7 @@ impl PlaybackPage {
         cx: &mut gpui::Context<Self>,
     ) -> Self {
         let (report_effects, queue_effects) = lifecycle::bind_ports(&emby, ports, cx);
+        let workspace_identity = emby.server.workspace_identity();
         // Exercise the real page and event flow without starting FFmpeg or Vulkan.
         PlaybackPage::register_image_cleanup(cx);
         let mut presentation = PlaybackPresentationState::new(
@@ -110,6 +111,12 @@ impl PlaybackPage {
             queue_effects,
             emby,
             gamepad: gamepad::PlaybackGamepad::disabled(),
+            danmaku: Default::default(),
+            danmaku_request: crate::effects::RequestSlot::new(
+                crate::effects::RequestScope::PlaybackDanmaku,
+                workspace_identity,
+            ),
+            danmaku_effects: Default::default(),
             subtitle_scale: 1.0,
         }
     }

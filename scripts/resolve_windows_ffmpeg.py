@@ -10,7 +10,7 @@ import shutil
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-ARCHIVE = "ffmpeg-n9.0-latest-win64-lgpl-shared-9.0.zip"
+ARCHIVE = "ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip"
 
 
 def resolve(downloads, output, build_commit):
@@ -39,9 +39,9 @@ def resolve(downloads, output, build_commit):
             raise ValueError("Expected the SDK's generated FFmpeg version header") from error
     # The floating archive directory contains 'latest'; ffversion.h records the
     # actual upstream version, Git commit and BtbN build date.
-    match = re.search(r'^#define\s+FFMPEG_VERSION\s+"(n9\.0(?:\.\d+)?-[0-9]+-g([0-9a-f]+)(?:-[0-9]{8})?)"\s*$', header, re.MULTILINE)
+    match = re.search(r'^#define\s+FFMPEG_VERSION\s+"(n9\.\d+(?:\.\d+)?-[0-9]+-g([0-9a-f]+)(?:-[0-9]{8})?)"\s*$', header, re.MULTILINE)
     if not match:
-        raise ValueError("Expected a versioned FFmpeg 9.0 x64 LGPL shared SDK")
+        raise ValueError("Expected a versioned FFmpeg 9 x64 LGPL shared SDK")
     lock = json.loads((ROOT / "packaging/windows/native-lock.json").read_text(encoding="utf-8"))
     lock["ffmpeg"] = dict(
         name="ffmpeg", version=match[1], filename=ARCHIVE,

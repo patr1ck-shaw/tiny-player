@@ -1,5 +1,6 @@
 use super::{AppLanguage, memory_budget::MemoryBudget};
 use crate::{
+    danmaku::{DanmakuArea, DanmakuFontScale, DanmakuOpacity, DanmakuSettings, DanmakuSpeed},
     media::{
         PlaybackLanguagePreferences, SubtitleAppearance, SubtitleBackground, SubtitleOutline,
         SubtitleTextColor, TrackLanguage,
@@ -51,6 +52,7 @@ pub(crate) enum SettingsCategory {
     General,
     Appearance,
     Playback,
+    Danmaku,
     Cache,
     Memory,
     Disk,
@@ -59,18 +61,20 @@ pub(crate) enum SettingsCategory {
 }
 
 impl SettingsCategory {
-    pub(crate) const USER: [Self; 6] = [
+    pub(crate) const USER: [Self; 7] = [
         Self::General,
         Self::Appearance,
         Self::Playback,
+        Self::Danmaku,
         Self::Memory,
         Self::Disk,
         Self::About,
     ];
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::General,
         Self::Appearance,
         Self::Playback,
+        Self::Danmaku,
         Self::Cache,
         Self::Memory,
         Self::Disk,
@@ -83,6 +87,7 @@ impl SettingsCategory {
             Self::General => "常规",
             Self::Appearance => "外观",
             Self::Playback => "播放",
+            Self::Danmaku => "弹幕",
             Self::Cache => "缓存策略",
             Self::Memory => "内存缓存",
             Self::Disk => "磁盘缓存",
@@ -144,6 +149,13 @@ pub(crate) enum SettingsIntent {
     SubtitleTextColor(SubtitleTextColor),
     SubtitleOutline(SubtitleOutline),
     SubtitleBackground(SubtitleBackground),
+    DanmakuEnabled(bool),
+    DanmakuEndpoint(String),
+    DanmakuToken(String),
+    DanmakuOpacity(DanmakuOpacity),
+    DanmakuSpeed(DanmakuSpeed),
+    DanmakuFontScale(DanmakuFontScale),
+    DanmakuArea(DanmakuArea),
     Toggle(ToggleSetting),
     EditNumber {
         field: NumericSetting,
@@ -162,6 +174,7 @@ pub(crate) struct SettingsSnapshot {
     pub(crate) app_language: AppLanguage,
     pub(crate) track_languages: PlaybackLanguagePreferences,
     pub(crate) subtitle_appearance: SubtitleAppearance,
+    pub(crate) danmaku: DanmakuSettings,
 }
 
 #[derive(Default)]
@@ -172,6 +185,7 @@ pub(crate) struct SettingsChange {
     pub(crate) app_language: Option<AppLanguage>,
     pub(crate) languages: Option<PlaybackLanguagePreferences>,
     pub(crate) subtitle_appearance: Option<SubtitleAppearance>,
+    pub(crate) danmaku: Option<DanmakuSettings>,
 }
 
 /// Search/category metadata is independent of the concrete GPUI control.

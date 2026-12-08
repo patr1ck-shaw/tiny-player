@@ -19,6 +19,7 @@ fn controller(mode: SettingsMode) -> SettingsController {
             track_languages: PlaybackLanguagePreferences::default(),
             playback_debug_log: false,
             subtitle_appearance: Default::default(),
+            danmaku: Default::default(),
         },
         mode,
     )
@@ -396,6 +397,7 @@ fn integer_edit_normalizes_dependencies_without_changing_the_requested_value() {
             track_languages: PlaybackLanguagePreferences::default(),
             playback_debug_log: false,
             subtitle_appearance: Default::default(),
+            danmaku: Default::default(),
         },
         SettingsMode::Development,
     );
@@ -499,6 +501,7 @@ fn subtitle_appearance_updates_preserve_vertical_position() {
             text_color: SubtitleTextColor::Yellow,
             ..Default::default()
         },
+        danmaku: Default::default(),
     };
 
     SettingsPersistenceAdapter::apply(snapshot, &mut config);

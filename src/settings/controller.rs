@@ -4,6 +4,7 @@ use super::{
     values::{BYTES_PER_MIB, parse_seconds},
 };
 use crate::{
+    danmaku::DanmakuSettings,
     media::{PlaybackLanguagePreferences, SubtitleAppearance},
     theme::ColorTheme,
 };
@@ -29,6 +30,7 @@ pub(crate) struct SettingsVm<'a> {
     pub(crate) app_language: AppLanguage,
     pub(crate) track_languages: PlaybackLanguagePreferences,
     pub(crate) subtitle_appearance: SubtitleAppearance,
+    pub(crate) danmaku: &'a DanmakuSettings,
     pub(crate) category: SettingsCategory,
     pub(crate) query: &'a str,
     pub(crate) editable: bool,
@@ -89,6 +91,7 @@ impl SettingsController {
             app_language: self.snapshot.app_language,
             track_languages: self.snapshot.track_languages,
             subtitle_appearance: self.snapshot.subtitle_appearance,
+            danmaku: &self.snapshot.danmaku,
             category: self.category,
             query: &self.query,
             editable: !self.closed,
@@ -190,6 +193,13 @@ impl SettingsController {
             SettingsIntent::SubtitleBackground(background) => {
                 self.snapshot.subtitle_appearance.background = background;
             }
+            SettingsIntent::DanmakuEnabled(enabled) => self.snapshot.danmaku.enabled = enabled,
+            SettingsIntent::DanmakuEndpoint(api_base) => self.snapshot.danmaku.api_base = api_base,
+            SettingsIntent::DanmakuToken(api_token) => self.snapshot.danmaku.api_token = api_token,
+            SettingsIntent::DanmakuOpacity(opacity) => self.snapshot.danmaku.opacity = opacity,
+            SettingsIntent::DanmakuSpeed(speed) => self.snapshot.danmaku.speed = speed,
+            SettingsIntent::DanmakuFontScale(scale) => self.snapshot.danmaku.font_scale = scale,
+            SettingsIntent::DanmakuArea(area) => self.snapshot.danmaku.area = area,
             SettingsIntent::Toggle(setting) => {
                 let value = match setting {
                     ToggleSetting::DecoderFramedrop => &mut config.decoder_framedrop,
@@ -215,6 +225,7 @@ impl SettingsController {
                 unreachable!()
             }
         }
+        self.snapshot.danmaku = self.snapshot.danmaku.clone().normalized();
         let changed = self.snapshot != previous;
         // Validation is a visible model transition even when the accepted
         // configuration is unchanged. Repeated invalid edits do not request
@@ -233,6 +244,8 @@ impl SettingsController {
             subtitle_appearance: (self.snapshot.subtitle_appearance
                 != previous.subtitle_appearance)
                 .then_some(self.snapshot.subtitle_appearance),
+            danmaku: (self.snapshot.danmaku != previous.danmaku)
+                .then(|| self.snapshot.danmaku.clone()),
         }
     }
 }

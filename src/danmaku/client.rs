@@ -1,0 +1,208 @@
+//! Client for a `danmu_api` compatible endpoint.
+//!
+//! The service speaks the dandanplay v2 protocol, so only two calls are
+//! needed: match a playback title to an episode id, then pull that episode's
+//! comments. Everything is blocking; callers run it on the background
+//! executor.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use reqwest::blocking::Client;
+use serde_json::{Value, json};
+
+use super::model::{DanmakuComment, DanmakuMode, DanmakuTrack};
+use super::settings::DanmakuSettings;
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) struct DanmakuClient {
+    http: Client,
+    api_base: String,
+    api_token: String,
+}
+
+impl DanmakuClient {
+    pub(crate) fn new(settings: &DanmakuSettings) -> Result<Self> {
+        let http = Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .context("无法创建弹幕 HTTP 客户端")?;
+        Ok(Self {
+            http,
+            api_base: settings.api_base.clone(),
+            api_token: settings.api_token.clone(),
+        })
+    }
+
+    /// `{base}` or `{base}/{token}` depending on whether a token is configured.
+    fn endpoint(&self, path: &str) -> String {
+        if self.api_token.is_empty() {
+            format!("{}{}", self.api_base, path)
+        } else {
+            format!("{}/{}{}", self.api_base, self.api_token, path)
+        }
+    }
+
+    /// Match a playback title to an episode, then fetch its comments.
+    pub(crate) fn load(&self, title: &str) -> Result<DanmakuTrack> {
+        let file_name = title.trim();
+        if file_name.is_empty() {
+            bail!("播放标题为空，无法匹配弹幕");
+        }
+        let (episode_id, matched_title) = self.match_episode(file_name)?;
+        let comments = self.comments(episode_id)?;
+        Ok(DanmakuTrack::new(comments, matched_title))
+    }
+
+    fn match_episode(&self, file_name: &str) -> Result<(i64, Option<String>)> {
+        let url = self.endpoint("/api/v2/match");
+        let body = json!({ "fileName": file_name, "fileHash": "" });
+        let response = self
+            .http
+            .post(&url)
+            .json(&body)
+            .send()
+            .with_context(|| format!("请求弹幕匹配失败：{url}"))?;
+        if !response.status().is_success() {
+            bail!("弹幕匹配返回 HTTP {}", response.status());
+        }
+        let payload: Value = response.json().context("弹幕匹配响应不是合法 JSON")?;
+
+        let matched = payload
+            .get("isMatched")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !matched {
+            bail!("未匹配到弹幕剧集");
+        }
+        let first = payload
+            .get("matches")
+            .and_then(Value::as_array)
+            .and_then(|matches| matches.first())
+            .ok_or_else(|| anyhow!("弹幕匹配结果为空"))?;
+        let episode_id = first
+            .get("episodeId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("弹幕匹配结果缺少 episodeId"))?;
+        let matched_title = first
+            .get("animeTitle")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Ok((episode_id, matched_title))
+    }
+
+    fn comments(&self, episode_id: i64) -> Result<Vec<DanmakuComment>> {
+        let url = self.endpoint(&format!(
+            "/api/v2/comment/{episode_id}?format=json&duration=true"
+        ));
+        let response = self
+            .http
+            .get(&url)
+            .send()
+            .with_context(|| format!("请求弹幕内容失败：{url}"))?;
+        if !response.status().is_success() {
+            bail!("弹幕内容返回 HTTP {}", response.status());
+        }
+        let payload: Value = response.json().context("弹幕内容响应不是合法 JSON")?;
+        let raw = payload
+            .get("comments")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("弹幕内容缺少 comments 字段"))?;
+        Ok(raw.iter().filter_map(parse_comment).collect())
+    }
+}
+
+/// dandanplay returns either `{"p": "...", "m": "..."}` objects or bare
+/// `"time,mode,color,uid,text"` strings. Accept both.
+fn parse_comment(entry: &Value) -> Option<DanmakuComment> {
+    let (parameters, text) = match entry {
+        Value::String(line) => {
+            let mut parts = line.splitn(5, ',');
+            let time = parts.next()?;
+            let mode = parts.next()?;
+            let color = parts.next()?;
+            let _uid = parts.next();
+            let text = parts.next()?;
+            (format!("{time},{mode},{color}"), text.to_string())
+        }
+        Value::Object(map) => {
+            let parameters = map.get("p").and_then(Value::as_str)?;
+            let text = map.get("m").and_then(Value::as_str)?;
+            (parameters.to_string(), text.to_string())
+        }
+        _ => return None,
+    };
+
+    let mut fields = parameters.split(',');
+    let time_seconds = fields.next()?.trim().parse::<f64>().ok()?;
+    let mode = fields.next()?.trim().parse::<u8>().unwrap_or(1);
+    let color = fields
+        .next()
+        .and_then(|field| field.trim().parse::<u32>().ok())
+        .unwrap_or(0xffffff);
+
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(DanmakuComment {
+        time_seconds,
+        text: Arc::from(text.as_str()),
+        color,
+        mode: DanmakuMode::from_wire(mode),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_dandanplay_object_entries() {
+        let entry = json!({ "cid": 1, "p": "12.50,1,16711680,abc", "m": "hello" });
+        let comment = parse_comment(&entry).expect("comment");
+        assert!((comment.time_seconds - 12.5).abs() < f64::EPSILON);
+        assert_eq!(comment.text.as_ref(), "hello");
+        assert_eq!(comment.color, 0xff0000);
+        assert_eq!(comment.mode, DanmakuMode::Scroll);
+    }
+
+    #[test]
+    fn parses_flat_string_entries() {
+        let entry = Value::String("3.25,5,16777215,uid,top text".into());
+        let comment = parse_comment(&entry).expect("comment");
+        assert_eq!(comment.mode, DanmakuMode::Top);
+        assert_eq!(comment.text.as_ref(), "top text");
+    }
+
+    #[test]
+    fn rejects_malformed_entries() {
+        assert!(parse_comment(&json!({ "p": "not-a-number,1,0", "m": "x" })).is_none());
+        assert!(parse_comment(&json!({ "m": "missing p" })).is_none());
+        assert!(parse_comment(&json!({ "p": "1.0,1,0", "m": "   " })).is_none());
+    }
+
+    #[test]
+    fn endpoint_includes_token_only_when_present() {
+        let without = DanmakuClient {
+            http: Client::new(),
+            api_base: "http://host:9321".into(),
+            api_token: String::new(),
+        };
+        assert_eq!(
+            without.endpoint("/api/v2/match"),
+            "http://host:9321/api/v2/match"
+        );
+
+        let with = DanmakuClient {
+            http: Client::new(),
+            api_base: "http://host:9321".into(),
+            api_token: "87654321".into(),
+        };
+        assert_eq!(
+            with.endpoint("/api/v2/match"),
+            "http://host:9321/87654321/api/v2/match"
+        );
+    }
+}

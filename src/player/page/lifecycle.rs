@@ -47,6 +47,7 @@ impl PlaybackPage {
         let subtitle_scale = cache_config.subtitle_scale;
         let content_length = request.content_length;
         let (report_effects, queue_effects) = bind_ports(&request.emby, ports, cx);
+        let workspace_identity = request.emby.server.workspace_identity();
 
         let (video, error_message) = PlaybackBackendAdapter::start(
             BackendLoadRequest {
@@ -101,6 +102,12 @@ impl PlaybackPage {
             report_effects,
             queue_effects,
             gamepad: Default::default(),
+            danmaku: Default::default(),
+            danmaku_request: crate::effects::RequestSlot::new(
+                crate::effects::RequestScope::PlaybackDanmaku,
+                workspace_identity,
+            ),
+            danmaku_effects: Default::default(),
             subtitle_scale,
         };
         if page.session.controls_view().error.is_some() {
@@ -108,6 +115,7 @@ impl PlaybackPage {
         }
         page.presentation.subtitle.vertical_offset_fraction =
             crate::media::SubtitleStyle::get(cx).vertical_offset_fraction;
+        page.begin_danmaku_load(cx);
         page
     }
 
@@ -126,6 +134,7 @@ impl PlaybackPage {
 
     pub(super) fn back_to_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.gamepad.stop();
+        self.clear_danmaku();
         self.presentation.presentation_timers.close();
         self.session.cancel_poll();
         self.backend_poll.cancel();

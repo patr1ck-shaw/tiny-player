@@ -317,6 +317,58 @@ pub(super) fn playback_video_detail_section(
     })
 }
 
+pub(super) fn playback_danmaku_detail_section(
+    settings: &crate::danmaku::DanmakuSettings,
+    track: Option<&crate::danmaku::DanmakuTrack>,
+    loading: bool,
+    error: Option<&str>,
+) -> PlaybackDetailSection {
+    let mut rows = Vec::new();
+    let summary = if loading {
+        "加载中".to_string()
+    } else if let Some(error) = non_empty(error) {
+        error.to_string()
+    } else {
+        match track {
+            Some(track) => match non_empty(track.source_title()) {
+                Some(title) => title.to_string(),
+                None => "已匹配".to_string(),
+            },
+            None => "未启用".to_string(),
+        }
+    };
+    if let Some(track) = track {
+        rows.push(PlaybackDetailRow::new("弹幕数", track.len().to_string()).inline());
+    }
+    if settings.enabled {
+        push_detail_group_fmt(
+            &mut rows,
+            &[
+                ("区域", Some(settings.area.name().to_string())),
+                ("字号", Some(settings.font_scale.name().to_string())),
+                ("速度", Some(settings.speed.name().to_string())),
+                ("不透明度", Some(settings.opacity.name().to_string())),
+            ],
+        );
+    }
+    PlaybackDetailSection {
+        title: "Danmaku",
+        summary,
+        rows,
+    }
+}
+
+fn push_detail_group_fmt(rows: &mut Vec<PlaybackDetailRow>, fields: &[(&str, Option<String>)]) {
+    let mut inline = false;
+    for (label, value) in fields {
+        if let Some(value) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            let row = PlaybackDetailRow::new(*label, value);
+            rows.push(if inline { row.inline() } else { row });
+            inline = true;
+        }
+    }
+}
+
 pub(super) fn playback_audio_detail_section(
     info: Option<&PlaybackAudioInfo>,
     volume: f32,

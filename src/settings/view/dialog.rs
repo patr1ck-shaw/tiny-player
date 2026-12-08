@@ -136,6 +136,7 @@ mod tests {
                 subtitle: crate::media::TrackLanguage::ChineseTraditional,
             },
             subtitle_appearance: Default::default(),
+            danmaku: Default::default(),
         };
         for mode in [Development, User] {
             let dialog = cx.new(|cx| super::SettingsDialogState::new(snapshot.clone(), mode, cx));

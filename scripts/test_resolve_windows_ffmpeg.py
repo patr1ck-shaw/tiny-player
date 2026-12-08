@@ -76,7 +76,7 @@ class LatestFfmpegTests(unittest.TestCase):
 
     def test_incompatible_version_header_is_rejected(self):
         self.archive(version="n10.0-100-g123abcd-20261006")
-        with self.assertRaisesRegex(ValueError, "versioned FFmpeg 9.0"):
+        with self.assertRaisesRegex(ValueError, "versioned FFmpeg 9"):
             resolver.resolve(self.downloads, self.output, self.recipe_commit)
         self.assertFalse(self.output.exists())
 
