@@ -369,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn comments_older_than_the_window_are_not_placed() {
+    fn comments_older_than_the_window_scroll_off_the_left_edge() {
         let settings = settings(true);
         let stale = comment(10.0, "old", DanmakuMode::Scroll);
         let placed = layout(
@@ -379,6 +379,9 @@ mod tests {
             800.0,
             450.0,
         );
-        assert!(placed.is_empty());
+        // A past-due comment is still placed (lanes stay busy), but its left
+        // edge is already past the left of the frame, so nothing is drawn.
+        assert_eq!(placed.len(), 1);
+        assert!(placed[0].left < 0.0);
     }
 }
