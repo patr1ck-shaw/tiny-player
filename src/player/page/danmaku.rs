@@ -180,7 +180,8 @@ impl PlaybackPage {
         self.danmaku_request.invalidate();
         self.danmaku_effects.cancel();
         self.danmaku.begin_loading();
-        self.danmaku.restore_matches(candidates.clone(), Some(episode_id));
+        self.danmaku
+            .restore_matches(candidates.clone(), Some(episode_id));
         let token = self.danmaku_request.issue();
         let task = cx.background_spawn(async move { client.comments_for(matched) });
         self.danmaku_effects
