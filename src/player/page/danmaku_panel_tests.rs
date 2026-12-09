@@ -11,9 +11,7 @@ use super::presentation::PlaybackOverlay;
 use super::test_support::playback_window;
 use super::*;
 use crate::danmaku::{DanmakuMatch, DanmakuSettings, DanmakuState, DanmakuTrack};
-use gpui::{
-    AppContext as _, Entity, Modifiers, TestAppContext, VisualContext as _, VisualTestContext,
-};
+use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 
 /// Three candidates, so a pick by index and a pick by id can be told apart.
 fn candidates() -> Vec<DanmakuMatch> {
@@ -176,10 +174,16 @@ fn every_candidate_is_listed_and_pickable(cx: &mut TestAppContext) {
         cx.debug_bounds("playback-danmaku-matches").is_some(),
         "the candidate list is rendered"
     );
+    // `debug_bounds` wants `&'static str`, so each row is named by a match arm
+    // rather than by a formatted string.
     for candidate in candidates() {
-        let selector = format!("playback-danmaku-match-episode-{}", candidate.episode_id);
+        let selector = match candidate.episode_id {
+            11 => "playback-danmaku-match-episode-11",
+            12 => "playback-danmaku-match-episode-12",
+            _ => "playback-danmaku-match-episode-13",
+        };
         assert!(
-            cx.debug_bounds(&selector).is_some(),
+            cx.debug_bounds(selector).is_some(),
             "candidate {} must have its own row",
             candidate.episode_id
         );
@@ -213,7 +217,7 @@ fn hiding_keeps_the_candidates_and_showing_reloads_the_pick(cx: &mut TestAppCont
     // Hide: the track goes away, the candidate list stays so showing the
     // overlay again needs no new search.
     cx.update(|_, cx| {
-        page.update(cx, |page, cx| page.drop_danmaku_track());
+        page.update(cx, |page, _| page.drop_danmaku_track());
     });
     page.read_with(cx, |page, _| {
         assert!(page.danmaku.track().is_none(), "the track is dropped");
@@ -251,7 +255,7 @@ fn showing_the_overlay_without_a_pick_reloads_the_first_candidate(cx: &mut TestA
 }
 
 #[gpui::test]
-fn a_stale_pick_falls_back_to_the_first_candidate(cx: &mut TestAppContext) {
+fn a_stale_pick_falls_back_to_the_first_candidate() {
     let mut state = DanmakuState::default();
     state.matches_loaded(candidates(), Some(99));
     // The id survives `matches_loaded` even when the list no longer has it,
