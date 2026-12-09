@@ -97,10 +97,7 @@ pub(crate) fn layout(
         let width = estimated_text_width(&comment.text, font_size);
         let travel_width = f64::from(video_width.max(1.0) + width);
         let elapsed = position_seconds - comment.time_seconds;
-        if elapsed < 0.0 || elapsed > travel {
-            // Not yet due, or already across the frame: a comment that has
-            // travelled the full width would otherwise sit pinned to the left
-            // edge for the rest of the playthrough.
+        if elapsed < 0.0 {
             continue;
         }
 
