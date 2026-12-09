@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::model::{DanmakuComment, DanmakuMatch, DanmakuMode, DanmakuTrack};
 use super::settings::DanmakuSettings;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(crate) struct DanmakuClient {
     http: Client,
