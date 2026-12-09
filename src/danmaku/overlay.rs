@@ -110,7 +110,7 @@ pub(crate) fn layout(
                         break;
                     }
                 }
-                let Some(lane) = lane else {
+                let lane = lane.unwrap_or_else(|| {
                     // Every lane is still busy: the comment arrives late on the
                     // first free one instead of being dropped for the rest of
                     // the playthrough, which used to leave quiet gaps.
@@ -120,7 +120,7 @@ pub(crate) fn layout(
                         .min_by(|left, right| left.1.total_cmp(right.1))
                         .map(|(index, _)| index)
                         .unwrap_or(0)
-                };
+                });
                 // Keep the lane busy until this comment has completely cleared
                 // the right edge plus a gap so consecutive comments never touch.
                 let enter_seconds = travel * f64::from(width) / travel_width.max(1.0);
@@ -229,9 +229,9 @@ pub(crate) fn render(
                         .left(px(outline))
                         .top(px(outline))
                         .text_color(rgba(u32::from(alpha) << 24))
-                        .child(item.text.clone()),
+                        .child(item.text.to_string()),
                 )
-                .child(div().text_color(text_color).child(item.text.clone())),
+                .child(div().text_color(text_color).child(item.text.to_string())),
         );
     }
     overlay.into_any_element()
