@@ -11,7 +11,7 @@ use super::fullscreen::PLAYBACK_BACK_BUTTON_OFFSET_PX;
 use super::*;
 use crate::danmaku::{DanmakuMatch, DanmakuSettings};
 use crate::ui::editor::{Editor, EditorEvent};
-use gpui::{AnyElement, App, Entity};
+use gpui::{AnyElement, App, Entity, MouseDownEvent, Window};
 
 /// Debug selector of the controls-bar button.
 pub(super) const DANMAKU_BUTTON_ID: &str = "playback-danmaku-button";
@@ -22,8 +22,9 @@ pub(super) const DANMAKU_SEARCH_ID: &str = "playback-danmaku-search";
 
 /// Panel width in pixels.
 const PANEL_WIDTH_PX: f32 = 384.0;
-/// A long candidate list would push the panel off screen.
-const MAX_VISIBLE_MATCHES: usize = 6;
+/// Height cap of the candidate list, in pixels. The list itself scrolls, so the
+/// cap only keeps a long match list from pushing the steppers off screen.
+const MATCH_LIST_MAX_HEIGHT_PX: f32 = 168.0;
 
 impl PlaybackPage {
     /// Toggle the popover, keeping the other overlays mutually exclusive.
@@ -85,7 +86,17 @@ impl PlaybackPage {
         self.danmaku_editor = Some(entity);
     }
 
-    /// Apply one preference edit and persist it through the app.
+    /// Focus the search box so typing reaches it. The playback page puts the
+    /// focus back on its root handle every frame, so this has to run after the
+    /// editor was attached and be repeated when the user asks for it.
+    pub(super) fn focus_danmaku_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.danmaku_editor.clone() else {
+            return;
+        };
+        let handle = editor.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    }
+
     pub(super) fn adjust_danmaku(
         &mut self,
         edit: impl FnOnce(DanmakuSettings) -> DanmakuSettings,
@@ -95,8 +106,18 @@ impl PlaybackPage {
         self.apply_danmaku_settings(settings, cx);
     }
 
-    pub(super) fn render_danmaku_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_danmaku_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let had_editor = self.danmaku_editor.is_some();
         self.ensure_danmaku_editor(cx);
+        if !had_editor {
+            // First frame after the search box appeared: give it the keyboard
+            // so clicking the danmaku button is enough to start typing.
+            self.focus_danmaku_search(window, cx);
+        }
         let theme = crate::theme::get(cx);
         let settings = DanmakuSettings::get(cx);
         // Measured against the real video box: once playback is running the
@@ -130,6 +151,7 @@ impl PlaybackPage {
                             "显示"
                         },
                         settings.player_visible,
+                        |_, _, _| {},
                     ))
                     .child(panel_button(
                         entity.clone(),
@@ -137,6 +159,7 @@ impl PlaybackPage {
                         "playback-danmaku-close",
                         "关闭",
                         false,
+                        |_, _, _| {},
                     )),
             );
 
@@ -245,6 +268,16 @@ impl PlaybackPage {
                     ),
                     false,
                 ),
+                // Matches but no track: the overlay was hidden and shown again,
+                // or the candidate has not been loaded yet. Say so instead of a
+                // bare "no match" while the list below already shows rows.
+                None if !self.danmaku.matches().is_empty() => (
+                    format!(
+                        "匹配到 {} 个候选，点下面任意一条载入弹幕",
+                        self.danmaku.matches().len()
+                    ),
+                    true,
+                ),
                 None => ("还没有匹配到弹幕".to_string(), false),
             }
         };
@@ -265,6 +298,17 @@ impl PlaybackPage {
     fn render_danmaku_search_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = crate::theme::get(cx);
         let entity = cx.entity();
+        // The keyboard has to go back to the field whenever the user clicks it,
+        // because the playback page re-grabs focus for its own shortcuts. The
+        // hit layer below covers the field, and the two buttons next to it are
+        // re-focusing after their own click, so every path through this row
+        // leaves the caret in the box.
+        let focus_on_click = {
+            let focus_page = entity.clone();
+            move |_: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                focus_page.update(cx, |page, cx| page.focus_danmaku_search(window, cx));
+            }
+        };
         div()
             .flex()
             .items_center()
@@ -278,8 +322,24 @@ impl PlaybackPage {
                     .rounded_md()
                     .bg(theme.input_background)
                     .px_2()
+                    .relative()
                     .when_some(self.danmaku_editor.clone(), |this, editor| {
+                        let focus_page = entity.clone();
                         this.child(editor)
+                            // Transparent hit layer: the editor itself would
+                            // swallow the click without taking the keyboard.
+                            .child(
+                                div()
+                                    .id("playback-danmaku-search-hit")
+                                    .absolute()
+                                    .inset_0()
+                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        focus_page.update(cx, |page, cx| {
+                                            page.focus_danmaku_search(window, cx);
+                                        });
+                                    }),
+                            )
                     }),
             )
             .child(panel_button(
@@ -288,6 +348,7 @@ impl PlaybackPage {
                 "playback-danmaku-submit",
                 "搜索",
                 true,
+                focus_on_click.clone(),
             ))
             .child(panel_button(
                 entity.clone(),
@@ -295,6 +356,7 @@ impl PlaybackPage {
                 "playback-danmaku-reset",
                 "重载",
                 false,
+                focus_on_click,
             ))
             .into_any_element()
     }
@@ -305,24 +367,19 @@ impl PlaybackPage {
             return None;
         }
         let selected = self.danmaku.selected();
-        let visible = matches.iter().take(MAX_VISIBLE_MATCHES);
-        let hidden = matches.len().saturating_sub(MAX_VISIBLE_MATCHES);
         let mut list = div()
+            .id("playback-danmaku-match-list")
             .debug_selector(|| "playback-danmaku-matches".to_string())
+            .max_h(px(MATCH_LIST_MAX_HEIGHT_PX))
+            .min_h_0()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_1();
-        for (index, candidate) in visible.enumerate() {
+        // Every candidate stays reachable: no truncation, the list scrolls.
+        for (index, candidate) in matches.iter().enumerate() {
             let is_selected = selected == Some(candidate.episode_id);
             list = list.child(self.render_match_row(index, candidate, is_selected, cx));
-        }
-        if hidden > 0 {
-            list = list.child(
-                div()
-                    .text_xs()
-                    .text_color(crate::theme::get(cx).muted_foreground)
-                    .child(format!("还有 {hidden} 个候选")),
-            );
         }
         Some(list.into_any_element())
     }
@@ -357,8 +414,16 @@ impl PlaybackPage {
             .hover(|this| this.bg(theme.secondary_hover))
             .on_mouse_down(MouseButton::Left, move |_, _, cx: &mut App| {
                 cx.stop_propagation();
-                entity.update(cx, |page, cx| page.select_danmaku_match(episode_id, cx));
+                entity.update(cx, |page, cx| page.select_danmaku_index(index, cx));
             })
+            .child(
+                // Zero-based ordinal so a pick maps 1:1 onto the candidate the
+                // service returned, matching what the backend logs.
+                div()
+                    .flex_none()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("#{index}")),
+            )
             .child(
                 div()
                     .flex_1()
@@ -479,6 +544,7 @@ fn panel_button(
     id: &'static str,
     label: &'static str,
     active: bool,
+    after_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let tint = if active {
         theme.accent_text
@@ -501,9 +567,10 @@ fn panel_button(
         .text_color(tint)
         .bg(background)
         .hover(move |this| this.bg(hover))
-        .on_mouse_down(MouseButton::Left, move |_, _, cx: &mut App| {
+        .on_mouse_down(MouseButton::Left, move |event, window, cx: &mut App| {
             cx.stop_propagation();
             entity.update(cx, |page, cx| page.dispatch_danmaku_button(id, cx));
+            after_click(event, window, cx);
         })
         .child(label)
 }

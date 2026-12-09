@@ -50,6 +50,8 @@ mod view;
 #[cfg(test)]
 mod adapter_tests;
 #[cfg(test)]
+mod danmaku_panel_tests;
+#[cfg(test)]
 mod mouse_tests;
 #[cfg(test)]
 mod ports_tests;

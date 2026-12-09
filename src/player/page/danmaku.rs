@@ -56,8 +56,16 @@ impl PlaybackPage {
         match result {
             Ok((track, matches)) => {
                 let selected = track.episode_id();
+                let needs_comments = track.is_empty() && !matches.is_empty();
                 self.danmaku.loaded(track);
                 self.danmaku.matches_loaded(matches, selected);
+                if needs_comments {
+                    // The service matched episodes but handed back no comments
+                    // for the playing one: load the first candidate so the
+                    // overlay has something to show.
+                    self.select_danmaku_index(0, cx);
+                    return;
+                }
             }
             Err(error) => self.danmaku.failed(format!("{error:#}")),
         }
@@ -108,13 +116,39 @@ impl PlaybackPage {
             return;
         }
         match result {
-            Ok(matches) => self.danmaku.matches_loaded(matches, None),
+            Ok(matches) => {
+                let has_candidates = !matches.is_empty();
+                let first = if has_candidates {
+                    Some(matches[0].clone())
+                } else {
+                    None
+                };
+                self.danmaku.matches_loaded(matches, None);
+                if let Some(first) = first {
+                    // A search only lists candidates; load the first one so the
+                    // overlay is not left "matched but empty" until the user
+                    // clicks a row.
+                    self.load_danmaku_match(first, cx);
+                    return;
+                }
+            }
             Err(error) => self.danmaku.failed(format!("{error:#}")),
         }
         cx.notify();
     }
 
-    /// Load the comments of one explicitly picked candidate.
+    /// Load the comments of the candidate at `index` in the match list.
+    ///
+    /// Zero-based on purpose: the number shown next to a row is the index the
+    /// user types or reports, so it maps straight onto the returned list.
+    pub(super) fn select_danmaku_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(matched) = self.danmaku.matches().get(index).cloned() else {
+            return;
+        };
+        self.load_danmaku_match(matched, cx);
+    }
+
+    /// Load the comments of an explicitly picked candidate by episode id.
     pub(super) fn select_danmaku_match(&mut self, episode_id: i64, cx: &mut Context<Self>) {
         let Some(matched) = self
             .danmaku
@@ -125,6 +159,11 @@ impl PlaybackPage {
         else {
             return;
         };
+        self.load_danmaku_match(matched, cx);
+    }
+
+    fn load_danmaku_match(&mut self, matched: DanmakuMatch, cx: &mut Context<Self>) {
+        let episode_id = matched.episode_id;
         let settings = DanmakuSettings::get(cx);
         let client = match DanmakuClient::new(&settings) {
             Ok(client) => client,
@@ -134,10 +173,14 @@ impl PlaybackPage {
                 return;
             }
         };
+        // The candidate list has to survive the loading transition: it is what
+        // the user picks from, and it is also what restoring the panel after a
+        // hide/show relies on.
         let candidates = self.danmaku.matches().to_vec();
         self.danmaku_request.invalidate();
         self.danmaku_effects.cancel();
         self.danmaku.begin_loading();
+        self.danmaku.restore_matches(candidates.clone(), Some(episode_id));
         let token = self.danmaku_request.issue();
         let task = cx.background_spawn(async move { client.comments_for(matched) });
         self.danmaku_effects
@@ -164,7 +207,12 @@ impl PlaybackPage {
         }
         match result {
             Ok(track) => self.danmaku.loaded_selection(candidates, episode_id, track),
-            Err(error) => self.danmaku.failed(format!("{error:#}")),
+            Err(error) => {
+                // Keep the candidates on a failed fetch: the user can retry
+                // another row without re-running the search.
+                self.danmaku.matches_loaded(candidates, Some(episode_id));
+                self.danmaku.set_error(format!("{error:#}"));
+            }
         }
         cx.notify();
     }
@@ -182,10 +230,16 @@ impl PlaybackPage {
                 settings: Box::new(settings.clone()),
             });
         }
-        if !settings.player_visible {
-            self.clear_danmaku();
-        } else if settings.enabled && self.danmaku.track().is_none() && !self.danmaku.is_loading() {
-            self.begin_danmaku_load(cx);
+        if !settings.player_visible || !settings.enabled {
+            self.drop_danmaku_track();
+        } else if !self.danmaku.is_loading() && self.danmaku.track().is_none() {
+            // Showing the overlay again has to rebuild the track: hiding it
+            // dropped every comment, and the candidate list alone is not enough
+            // to paint anything.
+            match self.danmaku.first_candidate() {
+                Some(episode_id) => self.select_danmaku_match(episode_id, cx),
+                None => self.begin_danmaku_load(cx),
+            }
         }
         cx.notify();
     }
@@ -195,6 +249,15 @@ impl PlaybackPage {
         self.danmaku_request.invalidate();
         self.danmaku_effects.cancel();
         self.danmaku.clear();
+    }
+
+    /// Hide/show or disable/enable: the track goes away, but the candidate list
+    /// stays so showing the overlay again does not need a new search.
+    pub(super) fn drop_danmaku_track(&mut self) {
+        let matches = self.danmaku.matches().to_vec();
+        let selected = self.danmaku.selected();
+        self.clear_danmaku();
+        self.danmaku.restore_matches(matches, selected);
     }
 
     /// Font size in pixels the overlay paints with right now: derived from the

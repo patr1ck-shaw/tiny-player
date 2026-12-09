@@ -90,6 +90,21 @@ impl DanmakuState {
         self.selected = None;
     }
 
+    /// Put the candidate list back after a transition that cleared it, so a
+    /// pick can be retried without re-running the search.
+    pub(crate) fn restore_matches(&mut self, matches: Vec<DanmakuMatch>, selected: Option<i64>) {
+        self.matches = matches;
+        self.selected = selected;
+    }
+
+    /// Re-attach the first candidate after the overlay was hidden and shown
+    /// again: the track is gone, but the matches still describe the title.
+    pub(crate) fn first_candidate(&self) -> Option<i64> {
+        self.selected
+            .filter(|id| self.matches.iter().any(|entry| entry.episode_id == *id))
+            .or_else(|| self.matches.first().map(|entry| entry.episode_id))
+    }
+
     pub(crate) fn loaded(&mut self, track: DanmakuTrack) {
         self.track = Some(track);
         self.error = None;
@@ -121,6 +136,13 @@ impl DanmakuState {
         self.loading = false;
         self.matches.clear();
         self.selected = None;
+    }
+
+    /// Failure that keeps the candidate list usable for a retry.
+    pub(crate) fn set_error(&mut self, error: String) {
+        self.track = None;
+        self.error = Some(error);
+        self.loading = false;
     }
 }
 

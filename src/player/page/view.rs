@@ -5,7 +5,14 @@ impl Render for PlaybackPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.start_gamepad_input(window, cx);
         self.poll_backend(window, cx);
-        if !self.presentation.focus_handle.is_focused(window) {
+        // The page owns the keyboard except while an editable field is focused:
+        // the danmaku search box lives inside the player, so re-grabbing focus
+        // unconditionally would make it impossible to type.
+        let editor_focused = self
+            .danmaku_editor
+            .as_ref()
+            .is_some_and(|editor| editor.read(cx).focus_handle(cx).is_focused(window));
+        if !editor_focused && !self.presentation.focus_handle.is_focused(window) {
             window.focus(&self.presentation.focus_handle, cx);
         }
 
@@ -80,7 +87,7 @@ impl Render for PlaybackPage {
         // Built before the builder chain: the panel needs `&mut self`, while the
         // chain below only borrows the page immutably.
         let mut danmaku_panel = match self.presentation.active_overlay {
-            Some(PlaybackOverlay::Danmaku) => Some(self.render_danmaku_panel(cx)),
+            Some(PlaybackOverlay::Danmaku) => Some(self.render_danmaku_panel(window, cx)),
             _ => None,
         };
 

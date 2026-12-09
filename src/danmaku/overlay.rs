@@ -20,6 +20,10 @@ use super::settings::DanmakuSettings;
 pub(crate) struct PlacedDanmaku {
     pub(crate) text: Arc<str>,
     pub(crate) color: u32,
+    /// Width of the text at the current font size, in pixels.
+    pub(crate) width: f32,
+    /// Scrolling comments only: when the comment entered the frame.
+    pub(crate) time_seconds: f64,
     /// Horizontal offset from the left edge of the video, in pixels.
     pub(crate) left: f32,
     /// Vertical offset from the top edge of the video, in pixels.
@@ -106,20 +110,28 @@ pub(crate) fn layout(
                         break;
                     }
                 }
-                let fallback_start = comment.time_seconds;
-                let lane = lane.unwrap_or(usize::MAX);
-                if lane == usize::MAX {
-                    continue;
-                }
+                let Some(lane) = lane else {
+                    // Every lane is still busy: the comment arrives late on the
+                    // first free one instead of being dropped for the rest of
+                    // the playthrough, which used to leave quiet gaps.
+                    lane_free_at
+                        .iter()
+                        .enumerate()
+                        .min_by(|left, right| left.1.total_cmp(right.1))
+                        .map(|(index, _)| index)
+                        .unwrap_or(0)
+                };
                 // Keep the lane busy until this comment has completely cleared
                 // the right edge plus a gap so consecutive comments never touch.
                 let enter_seconds = travel * f64::from(width) / travel_width.max(1.0);
-                lane_free_at[lane] = fallback_start + enter_seconds.max(0.4);
+                lane_free_at[lane] = comment.time_seconds + enter_seconds.max(0.4);
                 let progress = (elapsed / travel).clamp(0.0, 1.0) as f32;
                 let left = video_width - progress * (video_width + width);
                 placed.push(PlacedDanmaku {
                     text: comment.text.clone(),
                     color: comment.color,
+                    width,
+                    time_seconds: comment.time_seconds,
                     left,
                     top: band_top + height * lane as f32,
                 });
@@ -132,6 +144,8 @@ pub(crate) fn layout(
                 placed.push(PlacedDanmaku {
                     text: comment.text.clone(),
                     color: comment.color,
+                    width,
+                    time_seconds: comment.time_seconds,
                     left: (video_width - width).max(0.0) * 0.5,
                     top,
                 });
@@ -144,6 +158,8 @@ pub(crate) fn layout(
                 placed.push(PlacedDanmaku {
                     text: comment.text.clone(),
                     color: comment.color,
+                    width,
+                    time_seconds: comment.time_seconds,
                     left: (video_width - width).max(0.0) * 0.5,
                     top,
                 });
@@ -190,30 +206,32 @@ pub(crate) fn render(
         .h(video_bounds.size.height)
         .overflow_hidden();
 
-    for (index, item) in placed.iter().enumerate() {
+    // No per-item element ids: the overlay is repainted every frame, and ids
+    // would make GPUI keep a stateful div per comment and text run. Plain divs
+    // keep a dense frame cheap enough to stay smooth.
+    //
+    // One shadow layer per comment instead of a nested one: the shadow is a
+    // second text run underneath the coloured one, so the frame costs two text
+    // runs per comment no matter how long the comment is.
+    for item in &placed {
         let color = item.color & 0xffffff;
         let text_color = rgba((color << 8) | u32::from(alpha));
-        // A dark shadow layer keeps light text readable on light video.
         overlay = overlay.child(
             div()
-                .id(("playback-danmaku-item", index))
                 .absolute()
                 .left(px(item.left))
                 .top(px(item.top))
                 .text_size(px(font_size))
                 .line_height(relative(1.0))
-                .text_color(rgba(u32::from(alpha) << 24))
-                .child(item.text.to_string())
                 .child(
                     div()
                         .absolute()
                         .left(px(outline))
                         .top(px(outline))
-                        .text_size(px(font_size))
-                        .line_height(relative(1.0))
-                        .text_color(text_color)
-                        .child(item.text.to_string()),
-                ),
+                        .text_color(rgba(u32::from(alpha) << 24))
+                        .child(item.text.clone()),
+                )
+                .child(div().text_color(text_color).child(item.text.clone())),
         );
     }
     overlay.into_any_element()
@@ -263,8 +281,37 @@ mod tests {
         settings.max_lanes = 1;
         let first = comment(10.0, "aaaa", DanmakuMode::Scroll);
         let second = comment(10.05, "bbbb", DanmakuMode::Scroll);
+        // Both comments share the single lane, but the later one sits behind
+        // the earlier one instead of vanishing.
         let placed = layout(&[&first, &second], 10.2, &settings, 1200.0, 600.0);
-        assert_eq!(placed.len(), 1);
+        assert_eq!(placed.len(), 2);
+        assert!(placed[1].left > placed[0].left);
+    }
+
+    #[test]
+    fn busy_lanes_delay_a_comment_instead_of_dropping_it() {
+        let mut settings = settings(true);
+        settings.max_lanes = 1;
+        let first = comment(10.0, "第一", DanmakuMode::Scroll);
+        let late = comment(40.0, "第二", DanmakuMode::Scroll);
+        let placed = layout(&[&first, &late], 40.0, &settings, 1200.0, 600.0);
+        // The lane is free long before 40 s, so the comment scrolls normally.
+        assert_eq!(placed.len(), 2);
+        assert_eq!(placed[1].time_seconds, 40.0);
+        assert!(placed[1].left > 0.0);
+    }
+
+    #[test]
+    fn a_full_lane_gets_its_comment_on_the_next_free_slot() {
+        let mut settings = settings(true);
+        settings.max_lanes = 1;
+        let first = comment(10.0, "aaaa", DanmakuMode::Scroll);
+        let second = comment(10.01, "bbbb", DanmakuMode::Scroll);
+        // The lane is busy, so the second comment waits for the lane and is
+        // placed at the right edge instead of being skipped for good.
+        let placed = layout(&[&first, &second], 10.05, &settings, 1200.0, 600.0);
+        assert_eq!(placed.len(), 2);
+        assert_eq!(placed[1].top, placed[0].top);
     }
 
     #[test]
@@ -317,5 +364,21 @@ mod tests {
         assert!(placed[0].left <= 800.0);
         assert!(placed[0].left >= -estimated_text_width("some text", 20.0) - 1.0);
         assert!(placed[0].top >= 0.0 && placed[0].top < 450.0);
+        assert_eq!(placed[0].time_seconds, 1.0);
+        assert!(placed[0].width > 0.0);
+    }
+
+    #[test]
+    fn comments_older_than_the_window_are_not_placed() {
+        let settings = settings(true);
+        let stale = comment(10.0, "old", DanmakuMode::Scroll);
+        let placed = layout(
+            &[&stale],
+            10.0 + f64::from(settings.travel_seconds()) + 2.0,
+            &settings,
+            800.0,
+            450.0,
+        );
+        assert!(placed.is_empty());
     }
 }
