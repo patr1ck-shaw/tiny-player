@@ -44,11 +44,23 @@ impl DanmakuComment {
     }
 }
 
+/// One episode the danmaku service matched for the current title.
+///
+/// The player lists these so the user can override the automatic pick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DanmakuMatch {
+    pub(crate) episode_id: i64,
+    /// Human readable `anime - episode` label for the picker.
+    pub(crate) title: String,
+}
+
 /// All comments for one playback, sorted by time and ready for rendering.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DanmakuTrack {
     comments: Vec<DanmakuComment>,
     source_title: Option<String>,
+    /// Episode id behind this track, so the picker can highlight it.
+    episode_id: Option<i64>,
 }
 
 impl DanmakuTrack {
@@ -62,6 +74,7 @@ impl DanmakuTrack {
         Self {
             comments,
             source_title,
+            episode_id: None,
         }
     }
 
@@ -75,6 +88,16 @@ impl DanmakuTrack {
 
     pub(crate) fn source_title(&self) -> Option<&str> {
         self.source_title.as_deref()
+    }
+
+    /// Record which episode this track came from.
+    pub(crate) fn with_episode_id(mut self, episode_id: Option<i64>) -> Self {
+        self.episode_id = episode_id;
+        self
+    }
+
+    pub(crate) fn episode_id(&self) -> Option<i64> {
+        self.episode_id
     }
 
     /// Comments that should be on screen for the given playback position.

@@ -6,7 +6,7 @@
 
 use super::subtitles::local_video_viewport_bounds;
 use super::*;
-use crate::danmaku::{DanmakuSettings, client::DanmakuClient, overlay};
+use crate::danmaku::{DanmakuMatch, DanmakuSettings, client::DanmakuClient, overlay};
 use crate::effects::RequestToken;
 use gpui::AnyElement;
 
@@ -32,7 +32,7 @@ impl PlaybackPage {
         };
         self.danmaku.begin_loading();
         let token = self.danmaku_request.issue();
-        let task = cx.background_spawn(async move { client.load(&title) });
+        let task = cx.background_spawn(async move { client.load_with_matches(&title) });
         self.danmaku_effects
             .replace(cx.spawn(async move |page, cx| {
                 let result = task.await;
@@ -44,7 +44,7 @@ impl PlaybackPage {
     fn finish_danmaku_load(
         &mut self,
         token: &RequestToken,
-        result: anyhow::Result<crate::danmaku::DanmakuTrack>,
+        result: anyhow::Result<(crate::danmaku::DanmakuTrack, Vec<DanmakuMatch>)>,
         cx: &mut Context<Self>,
     ) {
         if !token.is_current(&self.danmaku_request) {
@@ -54,8 +54,138 @@ impl PlaybackPage {
             return;
         }
         match result {
-            Ok(track) => self.danmaku.loaded(track),
+            Ok((track, matches)) => {
+                let selected = track.episode_id();
+                self.danmaku.loaded(track);
+                self.danmaku.matches_loaded(matches, selected);
+            }
             Err(error) => self.danmaku.failed(format!("{error:#}")),
+        }
+        cx.notify();
+    }
+
+    /// Re-run the match for a title the user typed in the player.
+    pub(super) fn search_danmaku(&mut self, query: &str, cx: &mut Context<Self>) {
+        let query = query.trim().to_string();
+        self.danmaku_query = query.clone();
+        self.danmaku_request.invalidate();
+        self.danmaku_effects.cancel();
+        if query.is_empty() {
+            self.danmaku.clear();
+            cx.notify();
+            return;
+        }
+        let settings = DanmakuSettings::get(cx);
+        let client = match DanmakuClient::new(&settings) {
+            Ok(client) => client,
+            Err(error) => {
+                self.danmaku.failed(format!("{error:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        self.danmaku.begin_loading();
+        let token = self.danmaku_request.issue();
+        let task = cx.background_spawn(async move { client.search(&query) });
+        self.danmaku_effects
+            .replace(cx.spawn(async move |page, cx| {
+                let result = task.await;
+                page.update(cx, |page, cx| {
+                    page.finish_danmaku_search(&token, result, cx)
+                })
+                .ok();
+            }));
+        cx.notify();
+    }
+
+    fn finish_danmaku_search(
+        &mut self,
+        token: &RequestToken,
+        result: anyhow::Result<Vec<DanmakuMatch>>,
+        cx: &mut Context<Self>,
+    ) {
+        if !token.is_current(&self.danmaku_request) || !self.danmaku_request.commit(token) {
+            return;
+        }
+        match result {
+            Ok(matches) => self.danmaku.matches_loaded(matches, None),
+            Err(error) => self.danmaku.failed(format!("{error:#}")),
+        }
+        cx.notify();
+    }
+
+    /// Load the comments of one explicitly picked candidate.
+    pub(super) fn select_danmaku_match(&mut self, episode_id: i64, cx: &mut Context<Self>) {
+        let Some(matched) = self
+            .danmaku
+            .matches()
+            .iter()
+            .find(|entry| entry.episode_id == episode_id)
+            .cloned()
+        else {
+            return;
+        };
+        let settings = DanmakuSettings::get(cx);
+        let client = match DanmakuClient::new(&settings) {
+            Ok(client) => client,
+            Err(error) => {
+                self.danmaku.failed(format!("{error:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        let candidates = self.danmaku.matches().to_vec();
+        self.danmaku_request.invalidate();
+        self.danmaku_effects.cancel();
+        self.danmaku.begin_loading();
+        let token = self.danmaku_request.issue();
+        let task = cx.background_spawn(async move { client.comments_for(matched) });
+        self.danmaku_effects
+            .replace(cx.spawn(async move |page, cx| {
+                let result = task.await;
+                page.update(cx, |page, cx| {
+                    page.finish_danmaku_selection(&token, episode_id, candidates, result, cx)
+                })
+                .ok();
+            }));
+        cx.notify();
+    }
+
+    fn finish_danmaku_selection(
+        &mut self,
+        token: &RequestToken,
+        episode_id: i64,
+        candidates: Vec<DanmakuMatch>,
+        result: anyhow::Result<crate::danmaku::DanmakuTrack>,
+        cx: &mut Context<Self>,
+    ) {
+        if !token.is_current(&self.danmaku_request) || !self.danmaku_request.commit(token) {
+            return;
+        }
+        match result {
+            Ok(track) => self.danmaku.loaded_selection(candidates, episode_id, track),
+            Err(error) => self.danmaku.failed(format!("{error:#}")),
+        }
+        cx.notify();
+    }
+
+    /// Apply player-side danmaku preferences: mirror them into the global so
+    /// the overlay repaints, and tell the app so they are persisted.
+    pub(super) fn apply_danmaku_settings(
+        &mut self,
+        settings: DanmakuSettings,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = settings.store(cx);
+        if changed {
+            cx.emit(PlaybackEvent::DanmakuSettingsChanged {
+                settings: Box::new(settings.clone()),
+            });
+        }
+        if !settings.player_visible {
+            self.clear_danmaku();
+        } else if settings.enabled && self.danmaku.track().is_none() && !self.danmaku.is_loading() {
+            self.begin_danmaku_load(cx);
         }
         cx.notify();
     }
@@ -65,6 +195,24 @@ impl PlaybackPage {
         self.danmaku_request.invalidate();
         self.danmaku_effects.cancel();
         self.danmaku.clear();
+    }
+
+    /// Font size in pixels the overlay paints with right now: derived from the
+    /// fitted video height, falling back to the stored base size before the
+    /// first frame has been measured.
+    pub(super) fn danmaku_font_size(&self, cx: &gpui::App) -> f32 {
+        let settings = DanmakuSettings::get(cx);
+        self.fitted_video_bounds()
+            .map(|bounds| settings.font_size(f32::from(bounds.size.height)))
+            .unwrap_or(settings.font_size_px)
+    }
+
+    /// The letterboxed video rectangle inside the viewport, once measured.
+    fn fitted_video_bounds(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+        let observed_video_bounds = self.presentation.frame.viewport_bounds?;
+        let video_bounds = local_video_viewport_bounds(observed_video_bounds);
+        let source_size = self.presentation.frame.source_size?;
+        aspect_fit_bounds(video_bounds, source_size)
     }
 
     pub(super) fn render_danmaku_overlay(&self, cx: &gpui::App) -> AnyElement {

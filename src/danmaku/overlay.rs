@@ -52,6 +52,11 @@ pub(crate) fn lane_count(video_height: f32, font_size: f32) -> usize {
     ((usable / height).floor() as usize).clamp(1, 24)
 }
 
+/// Lanes actually used for a frame: the geometry cap or the user's cap.
+pub(crate) fn effective_lane_count(video_height: f32, font_size: f32, max_lanes: usize) -> usize {
+    lane_count(video_height, font_size).min(max_lanes.clamp(1, 24))
+}
+
 /// Place every comment that should be visible at `position_seconds`.
 pub(crate) fn layout(
     comments: &[&DanmakuComment],
@@ -71,7 +76,7 @@ pub(crate) fn layout(
 
     let font_size = settings.font_size(video_height);
     let travel = f64::from(settings.travel_seconds().max(1.0));
-    let lanes = lane_count(video_height, font_size);
+    let lanes = effective_lane_count(video_height, font_size, settings.max_lanes);
     let height = lane_height(font_size);
     let band_top = video_height * SCROLL_BAND_MARGIN_FRACTION;
 
@@ -240,6 +245,26 @@ mod tests {
         let short = lane_count(180.0, 30.0);
         assert!(tall > short);
         assert!(short >= 1);
+    }
+
+    #[test]
+    fn lane_cap_shrinks_the_used_lanes() {
+        assert_eq!(effective_lane_count(2160.0, 30.0, 2), 2);
+        assert_eq!(effective_lane_count(2160.0, 30.0, 0), 1);
+        assert_eq!(
+            effective_lane_count(2160.0, 30.0, 24),
+            lane_count(2160.0, 30.0)
+        );
+    }
+
+    #[test]
+    fn lane_cap_keeps_further_comments_off_screen() {
+        let mut settings = settings(true);
+        settings.max_lanes = 1;
+        let first = comment(10.0, "aaaa", DanmakuMode::Scroll);
+        let second = comment(10.05, "bbbb", DanmakuMode::Scroll);
+        let placed = layout(&[&first, &second], 10.2, &settings, 1200.0, 600.0);
+        assert_eq!(placed.len(), 1);
     }
 
     #[test]

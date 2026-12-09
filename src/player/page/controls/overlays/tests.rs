@@ -87,6 +87,9 @@ fn overflowing_overlays_keep_volume_at_scroll_boundaries_then_forward_wheel_afte
         let scroll = page.read_with(cx, |page, _| match kind {
             PlaybackOverlay::Info => page.presentation.info_overlay_scroll_handle.clone(),
             PlaybackOverlay::Shortcuts => page.presentation.shortcuts_overlay_scroll_handle.clone(),
+            // The danmaku panel scrolls its own content, so it is outside this
+            // overlay-wheel-forwarding case.
+            PlaybackOverlay::Danmaku => page.presentation.shortcuts_overlay_scroll_handle.clone(),
         });
         assert!(scroll.max_offset().y > px(0.0));
         let position = cx.debug_bounds(selector).unwrap().center();
@@ -163,12 +166,15 @@ fn overlay_icons_follow_cache_speed_and_remain_available_without_a_duration(
             let speed = cx.debug_bounds("playback-download-speed").unwrap();
             let keyboard = cx.debug_bounds("playback-keyboard-button").unwrap();
             let info = cx.debug_bounds("playback-info-button").unwrap();
+            let danmaku = cx.debug_bounds("playback-danmaku-button").unwrap();
             assert!(speed.right() < keyboard.left());
             assert!(keyboard.right() < info.left());
+            assert!(info.right() < danmaku.left());
             assert_eq!(speed.top(), keyboard.top());
             assert_eq!(keyboard.top(), info.top());
+            assert_eq!(info.top(), danmaku.top());
             assert_eq!(info.top(), px(16.0));
-            assert_eq!(info.right(), px(width - 16.0));
+            assert_eq!(danmaku.right(), px(width - 16.0));
         }
     }
     page.update(cx, |page, cx| {

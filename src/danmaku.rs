@@ -10,7 +10,7 @@ pub(crate) mod model;
 pub(crate) mod overlay;
 pub(crate) mod settings;
 
-pub(crate) use model::DanmakuTrack;
+pub(crate) use model::{DanmakuMatch, DanmakuTrack};
 pub(crate) use settings::{
     DanmakuArea, DanmakuFontScale, DanmakuOpacity, DanmakuSettings, DanmakuSpeed,
 };
@@ -25,8 +25,8 @@ impl DanmakuSettings {
     }
 
     /// Store normalized preferences, returning whether anything changed.
-    pub(crate) fn store(self, cx: &mut App) -> bool {
-        let settings = self.normalized();
+    pub(crate) fn store(&self, cx: &mut App) -> bool {
+        let settings = self.clone().normalized();
         if cx.try_global::<Self>() == Some(&settings) {
             return false;
         }
@@ -47,6 +47,10 @@ pub(crate) struct DanmakuState {
     track: Option<DanmakuTrack>,
     error: Option<String>,
     loading: bool,
+    /// Every episode the service matched, so the user can switch between them.
+    matches: Vec<DanmakuMatch>,
+    /// Episode currently on screen, if any.
+    selected: Option<i64>,
 }
 
 impl DanmakuState {
@@ -62,16 +66,28 @@ impl DanmakuState {
         self.loading
     }
 
+    pub(crate) fn matches(&self) -> &[DanmakuMatch] {
+        &self.matches
+    }
+
+    pub(crate) fn selected(&self) -> Option<i64> {
+        self.selected
+    }
+
     pub(crate) fn clear(&mut self) {
         self.track = None;
         self.error = None;
         self.loading = false;
+        self.matches.clear();
+        self.selected = None;
     }
 
     pub(crate) fn begin_loading(&mut self) {
         self.track = None;
         self.error = None;
         self.loading = true;
+        self.matches.clear();
+        self.selected = None;
     }
 
     pub(crate) fn loaded(&mut self, track: DanmakuTrack) {
@@ -80,10 +96,31 @@ impl DanmakuState {
         self.loading = false;
     }
 
+    /// A manual pick: the candidate list survives so the user can switch again.
+    pub(crate) fn loaded_selection(
+        &mut self,
+        matches: Vec<DanmakuMatch>,
+        selected: i64,
+        track: DanmakuTrack,
+    ) {
+        self.track = Some(track);
+        self.error = None;
+        self.loading = false;
+        self.matches = matches;
+        self.selected = Some(selected);
+    }
+
+    pub(crate) fn matches_loaded(&mut self, matches: Vec<DanmakuMatch>, selected: Option<i64>) {
+        self.selected = selected.or_else(|| matches.first().map(|entry| entry.episode_id));
+        self.matches = matches;
+    }
+
     pub(crate) fn failed(&mut self, error: String) {
         self.track = None;
         self.error = Some(error);
         self.loading = false;
+        self.matches.clear();
+        self.selected = None;
     }
 }
 
@@ -102,5 +139,27 @@ mod tests {
         assert_eq!(state.error(), Some("boom"));
         state.clear();
         assert!(state.error().is_none() && state.track().is_none());
+    }
+
+    #[test]
+    fn manual_selection_keeps_the_candidate_list() {
+        let mut state = DanmakuState::default();
+        let matches = vec![
+            DanmakuMatch {
+                episode_id: 3,
+                title: "A - 1".into(),
+            },
+            DanmakuMatch {
+                episode_id: 4,
+                title: "A - 2".into(),
+            },
+        ];
+        state.matches_loaded(matches.clone(), None);
+        assert_eq!(state.selected(), Some(3));
+        state.loaded_selection(matches, 4, DanmakuTrack::default());
+        assert_eq!(state.matches().len(), 2);
+        assert_eq!(state.selected(), Some(4));
+        state.loaded(DanmakuTrack::default());
+        assert_eq!(state.matches().len(), 2);
     }
 }

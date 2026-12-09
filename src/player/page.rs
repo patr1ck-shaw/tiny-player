@@ -26,6 +26,7 @@ use tiny_playback::{
 mod backend_events;
 mod controls;
 mod danmaku;
+mod danmaku_panel;
 mod diagnostics;
 mod episodes;
 mod fullscreen;
@@ -94,6 +95,12 @@ pub enum PlaybackEvent {
     SubtitleVerticalPositionChanged {
         fraction: Option<f32>,
     },
+    /// The player's own danmaku panel changed a preference. The app persists it;
+    /// the global settings already hold the new value.
+    DanmakuSettingsChanged {
+        settings: Box<crate::danmaku::DanmakuSettings>,
+    },
+
     Update {
         update: PlaybackStateUpdate,
     },
@@ -113,6 +120,7 @@ impl PlaybackEvent {
             Self::SubtitleVerticalPositionChanged { .. } => {
                 "playback.subtitle_vertical_position_changed"
             }
+            Self::DanmakuSettingsChanged { .. } => "playback.danmaku_settings_changed",
             Self::Update { .. } => "playback.update",
             Self::Back { .. } => "playback.back",
             Self::Replace { .. } => "playback.replace",
@@ -136,6 +144,14 @@ pub struct PlaybackPage {
     danmaku: crate::danmaku::DanmakuState,
     danmaku_request: crate::effects::RequestSlot,
     danmaku_effects: crate::effects::EffectHandle<gpui::Task<()>>,
+    /// Title the user typed into the in-player danmaku search box.
+    danmaku_query: String,
+    /// The search editor handed to the danmaku panel, created lazily because
+    /// it needs the window's text input state.
+    danmaku_editor: Option<gpui::Entity<crate::ui::editor::Editor>>,
+    /// Font size measured against the real video bounds by the panel, so the
+    /// displayed pixel number is what the overlay will actually use.
+    danmaku_preview_font_size: Option<f32>,
     subtitle_scale: f32,
 }
 

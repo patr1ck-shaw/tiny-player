@@ -157,10 +157,14 @@ impl DanmakuArea {
 
 /// Everything the danmaku overlay needs at render time.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct DanmakuSettings {
+pub struct DanmakuSettings {
     /// Master switch. Off by default so existing users see no change.
     #[serde(default)]
     pub(crate) enabled: bool,
+    /// Show the overlay inside the player without touching the master switch.
+    /// Purely a session preference: it is the player's own on/off button.
+    #[serde(default = "default_player_visible")]
+    pub(crate) player_visible: bool,
     /// Base URL of the danmu_api compatible service, e.g. `http://host:9321`.
     #[serde(default = "default_api_base")]
     pub(crate) api_base: String,
@@ -176,6 +180,13 @@ pub(crate) struct DanmakuSettings {
     pub(crate) speed: DanmakuSpeed,
     #[serde(default)]
     pub(crate) font_scale: DanmakuFontScale,
+    /// Hard cap on how many lanes the overlay may use.
+    #[serde(default = "default_max_lanes")]
+    pub(crate) max_lanes: usize,
+    /// Caret pixel size chosen in the in-player panel; `font_scale` is kept in
+    /// sync so the settings window and the panel show the same size.
+    #[serde(default = "default_font_size_px")]
+    pub(crate) font_size_px: f32,
     #[serde(default)]
     pub(crate) area: DanmakuArea,
 }
@@ -184,16 +195,31 @@ fn default_api_base() -> String {
     "http://127.0.0.1:9321".to_string()
 }
 
+fn default_player_visible() -> bool {
+    true
+}
+
+fn default_max_lanes() -> usize {
+    DEFAULT_MAX_LANES
+}
+
+fn default_font_size_px() -> f32 {
+    DEFAULT_FONT_SIZE_PX
+}
+
 impl Default for DanmakuSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            player_visible: true,
             api_base: default_api_base(),
             api_token: String::new(),
             hidden: false,
             opacity: DanmakuOpacity::default(),
             speed: DanmakuSpeed::default(),
             font_scale: DanmakuFontScale::default(),
+            max_lanes: DEFAULT_MAX_LANES,
+            font_size_px: DEFAULT_FONT_SIZE_PX,
             area: DanmakuArea::default(),
         }
     }
@@ -207,12 +233,85 @@ impl DanmakuSettings {
             self.api_base = default_api_base();
         }
         self.api_token = self.api_token.trim().to_string();
+        self.max_lanes = self.max_lanes.clamp(MIN_MAX_LANES, MAX_MAX_LANES);
+        self.font_size_px = self.font_size_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX);
         self
     }
 
     /// Whether the overlay should draw for this playback.
     pub(crate) fn overlay_visible(&self) -> bool {
-        self.enabled && !self.hidden
+        self.enabled && !self.hidden && self.player_visible
+    }
+
+    /// Step the lane cap up or down by one, staying inside the range.
+    pub(crate) fn stepping_lanes(mut self, up: bool) -> Self {
+        let next = if up {
+            self.max_lanes.saturating_add(1)
+        } else {
+            self.max_lanes.saturating_sub(1)
+        };
+        self.max_lanes = next.clamp(MIN_MAX_LANES, MAX_MAX_LANES);
+        self
+    }
+
+    /// Step the pixel-based size used by the in-player panel. The preset is
+    /// re-derived afterwards so the two controls never disagree.
+    pub(crate) fn stepping_font_size(mut self, up: bool) -> Self {
+        let step = if up { FONT_SIZE_STEP } else { -FONT_SIZE_STEP };
+        self.font_size_px = (self.font_size_px + step).clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX);
+        self.font_scale = FONT_SIZE_PRESETS
+            .iter()
+            .position(|preset| (*preset - self.font_size_px).abs() < f32::EPSILON)
+            .map(|index| DanmakuFontScale::ALL[index])
+            .unwrap_or(self.font_scale);
+        self
+    }
+
+    /// Step the opacity preset up or down, stopping at the ends.
+    pub(crate) fn stepping_opacity(mut self, up: bool) -> Self {
+        let all = DanmakuOpacity::ALL;
+        let index = all
+            .iter()
+            .position(|opacity| *opacity == self.opacity)
+            .unwrap_or(1);
+        let next = if up {
+            (index + 1).min(all.len() - 1)
+        } else {
+            index.saturating_sub(1)
+        };
+        self.opacity = all[next];
+        self
+    }
+
+    /// Step the scrolling speed preset up (faster) or down.
+    pub(crate) fn stepping_speed(mut self, faster: bool) -> Self {
+        let all = DanmakuSpeed::ALL;
+        let index = all
+            .iter()
+            .position(|speed| *speed == self.speed)
+            .unwrap_or(1);
+        let next = if faster {
+            (index + 1).min(all.len() - 1)
+        } else {
+            index.saturating_sub(1)
+        };
+        self.speed = all[next];
+        self
+    }
+
+    /// Cycle the covered area between the scrolling band and the whole frame.
+    pub(crate) fn toggling_area(mut self) -> Self {
+        self.area = match self.area {
+            DanmakuArea::Full => DanmakuArea::ScrollOnly,
+            DanmakuArea::ScrollOnly => DanmakuArea::Full,
+        };
+        self
+    }
+
+    /// Flip the player-local visibility flag without touching the master switch.
+    pub(crate) fn toggling_player_visible(mut self) -> Self {
+        self.player_visible = !self.player_visible;
+        self
     }
 
     /// Alpha byte applied to danmaku text.
@@ -227,9 +326,32 @@ impl DanmakuSettings {
 
     /// Font size in pixels for a given video height.
     pub(crate) fn font_size(&self, video_height: f32) -> f32 {
-        (video_height * 0.038).clamp(14.0, 44.0) * self.font_scale.factor()
+        let scaled = (video_height * 0.038).clamp(14.0, 44.0) * self.font_scale.factor();
+        let px = self.font_size_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX);
+        if (px - DEFAULT_FONT_SIZE_PX).abs() < f32::EPSILON {
+            scaled
+        } else {
+            scaled * (px / DEFAULT_FONT_SIZE_PX)
+        }
+    }
+
+    /// Lane cap used by the overlay layout.
+    pub(crate) fn lane_limit(&self) -> usize {
+        self.max_lanes.clamp(MIN_MAX_LANES, MAX_MAX_LANES)
     }
 }
+
+/// Supported range for the danmaku lane cap.
+pub(crate) const MIN_MAX_LANES: usize = 1;
+pub(crate) const MAX_MAX_LANES: usize = 24;
+pub(crate) const DEFAULT_MAX_LANES: usize = 24;
+
+/// Pixel sizes the in-player panel can switch between.
+pub(crate) const FONT_SIZE_PRESETS: [f32; 3] = [18.0, 22.0, 26.0];
+pub(crate) const FONT_SIZE_STEP: f32 = 2.0;
+pub(crate) const MIN_FONT_SIZE_PX: f32 = 12.0;
+pub(crate) const MAX_FONT_SIZE_PX: f32 = 48.0;
+pub(crate) const DEFAULT_FONT_SIZE_PX: f32 = 22.0;
 
 #[cfg(test)]
 mod tests {
@@ -298,5 +420,134 @@ mod tests {
         };
         assert!(settings.font_size(100.0) >= 14.0);
         assert!(settings.font_size(4000.0) <= 44.0 * 1.35 + f32::EPSILON);
+    }
+
+    #[test]
+    fn lane_cap_is_clamped_and_steppable() {
+        assert_eq!(DanmakuSettings::default().lane_limit(), DEFAULT_MAX_LANES);
+        assert_eq!(
+            DanmakuSettings {
+                max_lanes: 0,
+                ..DanmakuSettings::default()
+            }
+            .lane_limit(),
+            MIN_MAX_LANES
+        );
+        assert_eq!(
+            DanmakuSettings {
+                max_lanes: 999,
+                ..DanmakuSettings::default()
+            }
+            .lane_limit(),
+            MAX_MAX_LANES
+        );
+        let stepped = DanmakuSettings {
+            max_lanes: 5,
+            ..DanmakuSettings::default()
+        }
+        .stepping_lanes(true);
+        assert_eq!(stepped.max_lanes, 6);
+        let floored = DanmakuSettings {
+            max_lanes: MIN_MAX_LANES,
+            ..DanmakuSettings::default()
+        }
+        .stepping_lanes(false);
+        assert_eq!(floored.max_lanes, MIN_MAX_LANES);
+    }
+
+    #[test]
+    fn font_size_steps_stop_at_the_ends() {
+        let settings = DanmakuSettings::default();
+        assert!(settings.clone().stepping_font_size(true).font_size_px > settings.font_size_px);
+        assert!(settings.clone().stepping_font_size(false).font_size_px < settings.font_size_px);
+        let huge = DanmakuSettings {
+            font_size_px: MAX_FONT_SIZE_PX,
+            ..DanmakuSettings::default()
+        }
+        .stepping_font_size(true);
+        assert!((huge.font_size_px - MAX_FONT_SIZE_PX).abs() < 0.01);
+        let tiny = DanmakuSettings {
+            font_size_px: MIN_FONT_SIZE_PX,
+            ..DanmakuSettings::default()
+        }
+        .stepping_font_size(false);
+        assert!((tiny.font_size_px - MIN_FONT_SIZE_PX).abs() < 0.01);
+    }
+
+    #[test]
+    fn player_toggle_hides_without_touching_the_master_switch() {
+        let settings = DanmakuSettings {
+            enabled: true,
+            ..DanmakuSettings::default()
+        };
+        assert!(settings.overlay_visible());
+        let hidden = DanmakuSettings {
+            player_visible: false,
+            ..settings
+        };
+        assert!(!hidden.overlay_visible());
+        assert!(hidden.enabled);
+    }
+
+    #[test]
+    fn older_caches_gain_the_new_fields() {
+        let settings: DanmakuSettings = serde_json::from_str(
+            r#"{"enabled":true,"api_base":"http://host:9321","hidden":false,"area":"Full"}"#,
+        )
+        .unwrap();
+        assert!(settings.enabled);
+        assert!(settings.player_visible);
+        assert_eq!(settings.max_lanes, DEFAULT_MAX_LANES);
+        assert!((settings.font_size_px - DEFAULT_FONT_SIZE_PX).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn pixel_font_size_steps_and_stays_in_range() {
+        let settings = DanmakuSettings {
+            font_size_px: DEFAULT_FONT_SIZE_PX,
+            ..DanmakuSettings::default()
+        };
+        let bigger = settings.clone().stepping_font_size(true);
+        assert!(bigger.font_size_px > settings.font_size_px);
+        let minimum = DanmakuSettings {
+            font_size_px: MIN_FONT_SIZE_PX,
+            ..DanmakuSettings::default()
+        };
+        assert!((minimum.stepping_font_size(false).font_size_px - MIN_FONT_SIZE_PX).abs() < 0.01);
+        let huge = DanmakuSettings {
+            font_size_px: 1.0e9,
+            ..DanmakuSettings::default()
+        }
+        .normalized();
+        assert!((huge.font_size_px - MAX_FONT_SIZE_PX).abs() < 0.01);
+    }
+
+    #[test]
+    fn opacity_speed_and_area_steps_cycle_within_bounds() {
+        let settings = DanmakuSettings::default();
+        assert_eq!(
+            settings.clone().stepping_opacity(true).opacity,
+            DanmakuOpacity::Strong
+        );
+        assert_eq!(
+            settings.clone().stepping_opacity(false).opacity,
+            DanmakuOpacity::Light
+        );
+        assert_eq!(
+            settings.clone().stepping_speed(true).speed,
+            DanmakuSpeed::Fast
+        );
+        assert_eq!(
+            settings.clone().stepping_speed(false).speed,
+            DanmakuSpeed::Slow
+        );
+        assert_eq!(
+            settings.clone().toggling_area().area,
+            DanmakuArea::ScrollOnly
+        );
+        assert_eq!(
+            settings.clone().toggling_area().toggling_area().area,
+            DanmakuArea::Full
+        );
     }
 }

@@ -82,15 +82,17 @@ impl TinyApp {
         cache.app_language.apply(cx);
         cache.track_languages.apply(cx);
         cache.subtitle_style.apply(cx);
+        cache.danmaku.clone().apply(cx);
         cache.items_sort.apply(cx);
         cx.observe_global::<crate::media::ItemSortPreferences>(|app, cx| {
             app.update_items_sort(crate::media::ItemSortPreferences::get(cx), cx);
         })
         .detach();
+        let device_id = cache.device_id.clone();
         let (cache, catalog) = crate::config::GlobalConfig::split(cache);
         let server_feature = crate::server::feature::ServerController::new(catalog);
         let window_persistence_enabled = startup_error.is_none();
-        let (emby_client, emby_client_error) = match EmbyClient::new(cache.device_id.clone()) {
+        let (emby_client, emby_client_error) = match EmbyClient::new(device_id) {
             Ok(client) => (Some(client), None),
             Err(error) => (None, Some(format!("{error}").into())),
         };

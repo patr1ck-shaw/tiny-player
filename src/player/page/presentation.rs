@@ -72,6 +72,8 @@ pub(super) enum PlaybackFeedback {
 pub(super) enum PlaybackOverlay {
     Info,
     Shortcuts,
+    /// In-player danmaku panel: manual matching plus display preferences.
+    Danmaku,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

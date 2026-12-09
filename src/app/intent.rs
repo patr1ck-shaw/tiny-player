@@ -60,6 +60,9 @@ impl TinyApp {
                     PlaybackEvent::SubtitleVerticalPositionChanged { fraction } => {
                         self.update_subtitle_vertical_position(fraction, cx)
                     }
+                    PlaybackEvent::DanmakuSettingsChanged { settings } => {
+                        self.update_playback_danmaku(*settings, cx)
+                    }
                     PlaybackEvent::Update { update } => self.update_playback_origin(update, cx),
                     PlaybackEvent::Back { update } => self.return_to_playback_origin(update, cx),
                     PlaybackEvent::Replace { request, update } => {

@@ -49,6 +49,20 @@ impl TinyApp {
         self.schedule_cache_save("保存字幕位置失败", cx);
     }
 
+    pub(super) fn update_playback_danmaku(
+        &mut self,
+        settings: crate::danmaku::DanmakuSettings,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = settings.normalized();
+        if self.cache.danmaku == settings {
+            return;
+        }
+        self.cache.danmaku.clone_from(&settings);
+        settings.store(cx);
+        self.schedule_cache_save("保存弹幕设置失败", cx);
+    }
+
     pub(super) fn schedule_cache_save(
         &mut self,
         error_prefix: &'static str,

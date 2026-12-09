@@ -117,6 +117,9 @@ impl PlaybackPage {
                 workspace_identity,
             ),
             danmaku_effects: Default::default(),
+            danmaku_query: String::new(),
+            danmaku_editor: None,
+            danmaku_preview_font_size: None,
             subtitle_scale: 1.0,
         }
     }

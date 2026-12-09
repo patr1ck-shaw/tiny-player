@@ -12,7 +12,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 
-use super::model::{DanmakuComment, DanmakuMode, DanmakuTrack};
+use super::model::{DanmakuComment, DanmakuMatch, DanmakuMode, DanmakuTrack};
 use super::settings::DanmakuSettings;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -45,18 +45,45 @@ impl DanmakuClient {
         }
     }
 
-    /// Match a playback title to an episode, then fetch its comments.
-    pub(crate) fn load(&self, title: &str) -> Result<DanmakuTrack> {
+    /// Ask the service for every candidate of this title, best match first.
+    pub(crate) fn search(&self, title: &str) -> Result<Vec<DanmakuMatch>> {
         let file_name = title.trim();
         if file_name.is_empty() {
             bail!("播放标题为空，无法匹配弹幕");
         }
-        let (episode_id, matched_title) = self.match_episode(file_name)?;
-        let comments = self.comments(episode_id)?;
-        Ok(DanmakuTrack::new(comments, matched_title))
+        let (matches, _) = self.match_episodes(file_name)?;
+        if matches.is_empty() {
+            bail!("未匹配到弹幕剧集");
+        }
+        Ok(matches)
     }
 
-    fn match_episode(&self, file_name: &str) -> Result<(i64, Option<String>)> {
+    /// Pull the comments of one explicit candidate.
+    pub(crate) fn comments_for(&self, matched: DanmakuMatch) -> Result<DanmakuTrack> {
+        let episode_id = matched.episode_id;
+        let comments = self.comments(episode_id)?;
+        Ok(DanmakuTrack::new(comments, Some(matched.title)).with_episode_id(Some(episode_id)))
+    }
+
+    /// One round trip: match the title, then fetch the best candidate.
+    pub(crate) fn load_with_matches(
+        &self,
+        title: &str,
+    ) -> Result<(DanmakuTrack, Vec<DanmakuMatch>)> {
+        let file_name = title.trim();
+        if file_name.is_empty() {
+            bail!("播放标题为空，无法匹配弹幕");
+        }
+        let (matches, _) = self.match_episodes(file_name)?;
+        let first = matches
+            .first()
+            .cloned()
+            .ok_or_else(|| anyhow!("弹幕匹配结果为空"))?;
+        let track = self.comments_for(first)?;
+        Ok((track, matches))
+    }
+
+    fn match_episodes(&self, file_name: &str) -> Result<(Vec<DanmakuMatch>, Option<i64>)> {
         let url = self.endpoint("/api/v2/match");
         let body = json!({ "fileName": file_name, "fileHash": "" });
         let response = self
@@ -77,20 +104,16 @@ impl DanmakuClient {
         if !matched {
             bail!("未匹配到弹幕剧集");
         }
-        let first = payload
+        let raw = payload
             .get("matches")
             .and_then(Value::as_array)
-            .and_then(|matches| matches.first())
             .ok_or_else(|| anyhow!("弹幕匹配结果为空"))?;
-        let episode_id = first
-            .get("episodeId")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| anyhow!("弹幕匹配结果缺少 episodeId"))?;
-        let matched_title = first
-            .get("animeTitle")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        Ok((episode_id, matched_title))
+        let matches: Vec<DanmakuMatch> = raw.iter().filter_map(parse_match).collect();
+        if matches.is_empty() {
+            bail!("弹幕匹配结果缺少 episodeId");
+        }
+        let best = matches.first().map(|entry| entry.episode_id);
+        Ok((matches, best))
     }
 
     fn comments(&self, episode_id: i64) -> Result<Vec<DanmakuComment>> {
@@ -114,8 +137,29 @@ impl DanmakuClient {
     }
 }
 
-/// dandanplay returns either `{"p": "...", "m": "..."}` objects or bare
-/// `"time,mode,color,uid,text"` strings. Accept both.
+/// danmu_api returns either `{"p": "...", "m": "..."}` objects or
+/// bare `"time,mode,color,uid,text"` strings. Accept both.
+fn parse_match(entry: &Value) -> Option<DanmakuMatch> {
+    let episode_id = entry.get("episodeId").and_then(Value::as_i64)?;
+    let anime_title = entry
+        .get("animeTitle")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let episode_title = entry
+        .get("episodeTitle")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let title = match (anime_title.is_empty(), episode_title.is_empty()) {
+        (false, false) => format!("{anime_title} - {episode_title}"),
+        (false, true) => anime_title.to_string(),
+        (true, false) => episode_title.to_string(),
+        (true, true) => episode_id.to_string(),
+    };
+    Some(DanmakuMatch { episode_id, title })
+}
+
 fn parse_comment(entry: &Value) -> Option<DanmakuComment> {
     let (parameters, text) = match entry {
         Value::String(line) => {
@@ -204,5 +248,26 @@ mod tests {
             with.endpoint("/api/v2/match"),
             "http://host:9321/87654321/api/v2/match"
         );
+    }
+
+    #[test]
+    fn parses_match_candidates_with_titles() {
+        let full = json!({ "episodeId": 7, "animeTitle": "Title", "episodeTitle": "EP1" });
+        assert_eq!(
+            parse_match(&full),
+            Some(DanmakuMatch {
+                episode_id: 7,
+                title: "Title - EP1".into()
+            })
+        );
+        let bare = json!({ "episodeId": 9 });
+        assert_eq!(
+            parse_match(&bare),
+            Some(DanmakuMatch {
+                episode_id: 9,
+                title: "9".into()
+            })
+        );
+        assert!(parse_match(&json!({ "animeTitle": "no id" })).is_none());
     }
 }

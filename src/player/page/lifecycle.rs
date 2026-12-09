@@ -43,6 +43,8 @@ impl PlaybackPage {
     ) -> Self {
         Self::register_image_cleanup(cx);
         let volume = volume_settings.normalized();
+        // Seed the danmaku search box before `request` is consumed field by field.
+        let danmaku_query = request.title.to_string();
         let source_protocol = playback_protocol(&request.url);
         let subtitle_scale = cache_config.subtitle_scale;
         let content_length = request.content_length;
@@ -108,6 +110,9 @@ impl PlaybackPage {
                 workspace_identity,
             ),
             danmaku_effects: Default::default(),
+            danmaku_query,
+            danmaku_editor: None,
+            danmaku_preview_font_size: None,
             subtitle_scale,
         };
         if page.session.controls_view().error.is_some() {

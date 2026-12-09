@@ -77,6 +77,13 @@ impl Render for PlaybackPage {
             window.request_animation_frame();
         }
 
+        // Built before the builder chain: the panel needs `&mut self`, while the
+        // chain below only borrows the page immutably.
+        let mut danmaku_panel = match self.presentation.active_overlay {
+            Some(PlaybackOverlay::Danmaku) => Some(self.render_danmaku_panel(cx)),
+            _ => None,
+        };
+
         div()
             .key_context("PlaybackPage")
             .track_focus(&self.presentation.focus_handle)
@@ -136,6 +143,10 @@ impl Render for PlaybackPage {
                         PlaybackOverlay::Shortcuts => {
                             self.render_shortcuts_overlay(window, cx).into_any_element()
                         }
+                        // Built above, because it needs `&mut self`.
+                        PlaybackOverlay::Danmaku => danmaku_panel
+                            .take()
+                            .unwrap_or_else(|| div().into_any_element()),
                     })
                     .with_priority(3),
                 )

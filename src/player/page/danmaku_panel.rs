@@ -1,0 +1,551 @@
+//! In-player danmaku panel: the button on the controls bar and the popover it
+//! opens.
+//!
+//! The panel is the only place a user can fix a wrong match, so it stays
+//! deliberately manual: search uses the text in the box (seeded with the
+//! playing title), every candidate can be switched to, and the display
+//! preferences (size, lanes, speed, opacity, area) are stepped with buttons
+//! that write straight into the global settings.
+
+use super::fullscreen::PLAYBACK_BACK_BUTTON_OFFSET_PX;
+use super::*;
+use crate::danmaku::{DanmakuMatch, DanmakuSettings};
+use crate::ui::editor::{Editor, EditorEvent};
+use gpui::{AnyElement, App, Entity};
+
+/// Debug selector of the controls-bar button.
+pub(super) const DANMAKU_BUTTON_ID: &str = "playback-danmaku-button";
+/// Debug selector of the popover root.
+pub(super) const DANMAKU_PANEL_ID: &str = "playback-danmaku-panel";
+/// Debug selector of the search field.
+pub(super) const DANMAKU_SEARCH_ID: &str = "playback-danmaku-search";
+
+/// Panel width in pixels.
+const PANEL_WIDTH_PX: f32 = 384.0;
+/// A long candidate list would push the panel off screen.
+const MAX_VISIBLE_MATCHES: usize = 6;
+
+impl PlaybackPage {
+    /// Toggle the popover, keeping the other overlays mutually exclusive.
+    pub(super) fn toggle_danmaku_panel(&mut self, cx: &mut Context<Self>) {
+        self.toggle_overlay(PlaybackOverlay::Danmaku, cx);
+    }
+
+    /// Single entry point for every button in the panel and its controls-bar
+    /// trigger. Keeping the dispatch id-based lets the buttons stay plain
+    /// closures that only own a handle to the page.
+    pub(super) fn dispatch_danmaku_button(&mut self, id: &str, cx: &mut Context<Self>) {
+        match id {
+            "playback-danmaku-submit" => self.submit_danmaku_query(cx),
+            "playback-danmaku-reset" => self.reset_danmaku_query(cx),
+            "playback-danmaku-close" => self.toggle_danmaku_panel(cx),
+            "playback-danmaku-toggle" => {
+                self.adjust_danmaku(DanmakuSettings::toggling_player_visible, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Search for the title typed into the panel.
+    pub(super) fn submit_danmaku_query(&mut self, cx: &mut Context<Self>) {
+        let query = self.danmaku_query.clone();
+        self.search_danmaku(&query, cx);
+    }
+
+    /// Reset the search box to the title being played and match it again.
+    pub(super) fn reset_danmaku_query(&mut self, cx: &mut Context<Self>) {
+        let title = self.title.to_string();
+        self.danmaku_query = title.clone();
+        if let Some(editor) = self.danmaku_editor.clone() {
+            editor.update(cx, |editor, cx| editor.set_value(title, cx));
+        }
+        self.begin_danmaku_load(cx);
+    }
+
+    /// Lazily create the search editor, which needs a window for its input.
+    fn ensure_danmaku_editor(&mut self, cx: &mut Context<Self>) {
+        if self.danmaku_editor.is_some() {
+            return;
+        }
+        let initial = self.danmaku_query.clone();
+        let entity = cx.new(|cx| {
+            Editor::new("搜索番剧或关键词，例如：片名 01", cx)
+                .search()
+                .default_value(initial)
+        });
+        cx.subscribe(&entity, |page, editor, event: &EditorEvent, cx| {
+            if matches!(event, EditorEvent::Changed) {
+                page.danmaku_query = editor.read(cx).value().to_string();
+            }
+            if matches!(event, EditorEvent::Submitted) {
+                page.submit_danmaku_query(cx);
+            }
+        })
+        .detach();
+        self.danmaku_editor = Some(entity);
+    }
+
+    /// Apply one preference edit and persist it through the app.
+    pub(super) fn adjust_danmaku(
+        &mut self,
+        edit: impl FnOnce(DanmakuSettings) -> DanmakuSettings,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = edit(DanmakuSettings::get(cx)).normalized();
+        self.apply_danmaku_settings(settings, cx);
+    }
+
+    pub(super) fn render_danmaku_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.ensure_danmaku_editor(cx);
+        let theme = crate::theme::get(cx);
+        let settings = DanmakuSettings::get(cx);
+        // Measured against the real video box: once playback is running the
+        // panel shows the exact pixel size the overlay paints with, otherwise
+        // it shows the stored base size.
+        self.danmaku_preview_font_size = Some(current_overlay_font_size(self, cx));
+        let font_size_px = self
+            .danmaku_preview_font_size
+            .unwrap_or(settings.font_size_px);
+        let entity = cx.entity();
+        let title = render_panel_title(font_size_px, settings.lane_limit(), theme);
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(title)
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(panel_button(
+                        entity.clone(),
+                        theme,
+                        "playback-danmaku-toggle",
+                        if settings.player_visible {
+                            "隐藏"
+                        } else {
+                            "显示"
+                        },
+                        settings.player_visible,
+                    ))
+                    .child(panel_button(
+                        entity.clone(),
+                        theme,
+                        "playback-danmaku-close",
+                        "关闭",
+                        false,
+                    )),
+            );
+
+        let mut panel = div()
+            .id(DANMAKU_PANEL_ID)
+            .debug_selector(|| DANMAKU_PANEL_ID.to_string())
+            .absolute()
+            .right(px(PLAYBACK_BACK_BUTTON_OFFSET_PX))
+            .bottom(px(PLAYBACK_BACK_BUTTON_OFFSET_PX))
+            .w(px(PANEL_WIDTH_PX))
+            .max_h(px(560.0))
+            .overflow_hidden()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.input_border)
+            .bg(theme.dialog_background)
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(header);
+
+        if let Some(status) = self.render_danmaku_status(cx) {
+            panel = panel.child(status);
+        }
+
+        panel = panel.child(self.render_danmaku_search_row(cx));
+
+        if let Some(list) = self.render_danmaku_matches(cx) {
+            panel = panel.child(list);
+        }
+
+        let steps = div()
+            .mt_1()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(self.render_step_row(
+                "字号",
+                format!("{font_size_px:.0} px"),
+                DanmakuAdjust::FontSize,
+                cx,
+            ))
+            .child(self.render_step_row(
+                "显示行数",
+                format!("{} 行", settings.lane_limit()),
+                DanmakuAdjust::Lanes,
+                cx,
+            ))
+            .child(self.render_step_row(
+                "速度",
+                settings.speed.name().to_string(),
+                DanmakuAdjust::Speed,
+                cx,
+            ))
+            .child(self.render_step_row(
+                "不透明度",
+                settings.opacity.name().to_string(),
+                DanmakuAdjust::Opacity,
+                cx,
+            ))
+            .child(self.render_step_row(
+                "显示区域",
+                settings.area.name().to_string(),
+                DanmakuAdjust::Area,
+                cx,
+            ));
+
+        panel
+            .child(
+                div()
+                    .id("playback-danmaku-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(steps),
+            )
+            .into_any_element()
+    }
+
+    fn render_danmaku_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let settings = DanmakuSettings::get(cx);
+        let theme = crate::theme::get(cx);
+        let (message, warning) = if !settings.enabled {
+            ("弹幕总开关未开启，请到 设置 → 弹幕 打开".to_string(), true)
+        } else if self.danmaku.is_loading() {
+            ("正在匹配弹幕…".to_string(), false)
+        } else if let Some(error) = self.danmaku.error() {
+            (error.to_string(), true)
+        } else {
+            match self.danmaku.track() {
+                Some(track) if track.is_empty() => ("这条视频没有弹幕".to_string(), false),
+                Some(track) => (
+                    format!(
+                        "已载入 {} 条{}",
+                        track.len(),
+                        track
+                            .source_title()
+                            .map(|title| format!(" · {title}"))
+                            .unwrap_or_default()
+                    ),
+                    false,
+                ),
+                None => ("还没有匹配到弹幕".to_string(), false),
+            }
+        };
+        Some(
+            div()
+                .debug_selector(|| "playback-danmaku-status".to_string())
+                .text_xs()
+                .text_color(if warning {
+                    theme.error
+                } else {
+                    theme.muted_foreground
+                })
+                .child(message)
+                .into_any_element(),
+        )
+    }
+
+    fn render_danmaku_search_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::get(cx);
+        let entity = cx.entity();
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .debug_selector(|| DANMAKU_SEARCH_ID.to_string())
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(30.0))
+                    .rounded_md()
+                    .bg(theme.input_background)
+                    .px_2()
+                    .when_some(self.danmaku_editor.clone(), |this, editor| {
+                        this.child(editor)
+                    }),
+            )
+            .child(panel_button(
+                entity.clone(),
+                theme,
+                "playback-danmaku-submit",
+                "搜索",
+                true,
+            ))
+            .child(panel_button(
+                entity.clone(),
+                theme,
+                "playback-danmaku-reset",
+                "重载",
+                false,
+            ))
+            .into_any_element()
+    }
+
+    fn render_danmaku_matches(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let matches = self.danmaku.matches();
+        if matches.is_empty() {
+            return None;
+        }
+        let selected = self.danmaku.selected();
+        let visible = matches.iter().take(MAX_VISIBLE_MATCHES);
+        let hidden = matches.len().saturating_sub(MAX_VISIBLE_MATCHES);
+        let mut list = div()
+            .debug_selector(|| "playback-danmaku-matches".to_string())
+            .flex()
+            .flex_col()
+            .gap_1();
+        for (index, candidate) in visible.enumerate() {
+            let is_selected = selected == Some(candidate.episode_id);
+            list = list.child(self.render_match_row(index, candidate, is_selected, cx));
+        }
+        if hidden > 0 {
+            list = list.child(
+                div()
+                    .text_xs()
+                    .text_color(crate::theme::get(cx).muted_foreground)
+                    .child(format!("还有 {hidden} 个候选")),
+            );
+        }
+        Some(list.into_any_element())
+    }
+
+    fn render_match_row(
+        &self,
+        index: usize,
+        candidate: &DanmakuMatch,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = crate::theme::get(cx);
+        let entity = cx.entity();
+        let episode_id = candidate.episode_id;
+        let title = candidate.title.clone();
+        div()
+            .id(("playback-danmaku-match", index))
+            .debug_selector(move || format!("playback-danmaku-match-episode-{episode_id}"))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_xs()
+            .bg(if selected {
+                theme.element_selected
+            } else {
+                theme.input_background
+            })
+            .hover(|this| this.bg(theme.secondary_hover))
+            .on_mouse_down(MouseButton::Left, move |_, _, cx: &mut App| {
+                cx.stop_propagation();
+                entity.update(cx, |page, cx| page.select_danmaku_match(episode_id, cx));
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_color(theme.foreground)
+                    .child(title),
+            )
+            .when(selected, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .text_color(theme.accent_text)
+                        .child("使用中"),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// One "label  ·  value" row for a stepped preference.
+    fn render_step_row(
+        &self,
+        label: &'static str,
+        value: String,
+        adjust: DanmakuAdjust,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = crate::theme::get(cx);
+        let entity = cx.entity();
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .text_xs()
+            .child(div().text_color(theme.muted_foreground).child(label))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(step_button(entity.clone(), theme, adjust, false))
+                    .child(
+                        div()
+                            .min_w(px(64.0))
+                            .text_center()
+                            .text_color(theme.foreground)
+                            .child(value),
+                    )
+                    .child(step_button(entity, theme, adjust, true)),
+            )
+            .into_any_element()
+    }
+}
+
+/// Which preference a stepper row edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DanmakuAdjust {
+    FontSize,
+    Lanes,
+    Speed,
+    Opacity,
+    Area,
+}
+
+impl DanmakuAdjust {
+    /// Debug selector prefix shared by the two buttons of a row.
+    fn id_prefix(self) -> &'static str {
+        match self {
+            Self::FontSize => "playback-danmaku-size",
+            Self::Lanes => "playback-danmaku-lanes",
+            Self::Speed => "playback-danmaku-speed",
+            Self::Opacity => "playback-danmaku-opacity",
+            Self::Area => "playback-danmaku-area",
+        }
+    }
+
+    /// Apply the step to a settings value.
+    fn apply(self, settings: DanmakuSettings, up: bool) -> DanmakuSettings {
+        match self {
+            Self::FontSize => settings.stepping_font_size(up),
+            Self::Lanes => settings.stepping_lanes(up),
+            Self::Speed => settings.stepping_speed(up),
+            Self::Opacity => settings.stepping_opacity(up),
+            Self::Area => settings.toggling_area(),
+        }
+    }
+}
+
+/// Header of the panel: the label plus the current display shape.
+fn render_panel_title(size_px: f32, lanes: usize, theme: &crate::theme::TinyTheme) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .child(div().text_sm().text_color(theme.foreground).child("弹幕"))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .overflow_hidden()
+                .child(format!("{size_px:.0}px · {lanes} 行")),
+        )
+        .into_any_element()
+}
+
+/// Font size in pixels the overlay paints with for the current video box,
+/// falling back to the stored base size before the first frame is measured.
+fn current_overlay_font_size(page: &PlaybackPage, cx: &gpui::App) -> f32 {
+    page.danmaku_font_size(cx)
+}
+
+/// A small pill button. Buttons share one dispatcher so the panel stays a
+/// pure function of the page state.
+fn panel_button(
+    entity: Entity<PlaybackPage>,
+    theme: &crate::theme::TinyTheme,
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+) -> impl IntoElement {
+    let tint = if active {
+        theme.accent_text
+    } else {
+        theme.muted_foreground
+    };
+    let background = theme.input_background;
+    let hover = theme.secondary_hover;
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(24.0))
+        .px_2()
+        .rounded_md()
+        .cursor_pointer()
+        .text_xs()
+        .text_color(tint)
+        .bg(background)
+        .hover(move |this| this.bg(hover))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx: &mut App| {
+            cx.stop_propagation();
+            entity.update(cx, |page, cx| page.dispatch_danmaku_button(id, cx));
+        })
+        .child(label)
+}
+
+/// Stable debug selector for one stepper button.
+fn panel_step_selector(prefix: &str, suffix: &str) -> String {
+    format!("{prefix}-{suffix}")
+}
+
+/// A `-`/`+` stepper for one preference row.
+fn step_button(
+    entity: Entity<PlaybackPage>,
+    theme: &crate::theme::TinyTheme,
+    row: DanmakuAdjust,
+    up: bool,
+) -> impl IntoElement {
+    let id_prefix = row.id_prefix();
+    let suffix = if up { "up" } else { "down" };
+    let glyph = if up { "+" } else { "-" };
+    let foreground = theme.foreground;
+    let background = theme.input_background;
+    let hover = theme.secondary_hover;
+    div()
+        .id(gpui::ElementId::Name(
+            format!("{id_prefix}-{suffix}").into(),
+        ))
+        .debug_selector(move || panel_step_selector(id_prefix, suffix))
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(22.0))
+        .rounded_sm()
+        .cursor_pointer()
+        .text_sm()
+        .text_color(foreground)
+        .bg(background)
+        .hover(move |this| this.bg(hover))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx: &mut App| {
+            cx.stop_propagation();
+            entity.update(cx, |page, cx| {
+                page.adjust_danmaku(|settings| row.apply(settings, up), cx)
+            });
+        })
+        .child(glyph)
+}

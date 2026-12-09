@@ -65,6 +65,13 @@ impl PlaybackPage {
                 PlaybackOverlay::Info,
                 cx,
             ))
+            .child(self.render_overlay_button(
+                super::danmaku_panel::DANMAKU_BUTTON_ID,
+                "icons/messages-square.svg",
+                "弹幕",
+                PlaybackOverlay::Danmaku,
+                cx,
+            ))
     }
 
     fn render_overlay_button(
