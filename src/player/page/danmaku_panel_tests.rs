@@ -36,14 +36,49 @@ fn candidates() -> Vec<DanmakuMatch> {
 /// Open the panel the way the toolbar button does and let it render. The first
 /// frame creates the search editor, the second frame focuses it.
 fn open_panel(page: &Entity<PlaybackPage>, cx: &mut VisualTestContext) {
-    page.update(cx, |page, cx| {
-        page.toggle_overlay(PlaybackOverlay::Danmaku, cx);
-    });
+    toggle_panel(page, cx);
     cx.run_until_parked();
+    focus_search(page, cx);
+    cx.run_until_parked();
+}
+
+/// Toggle the danmaku panel without touching the keyboard.
+fn toggle_panel(page: &Entity<PlaybackPage>, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        page.update(cx, |page, cx| {
+            page.toggle_overlay(PlaybackOverlay::Danmaku, cx);
+        });
+    });
+}
+
+/// Hand the keyboard to the search box the way the toolbar button does.
+fn focus_search(page: &Entity<PlaybackPage>, cx: &mut VisualTestContext) {
     cx.update(|window, cx| {
         page.update(cx, |page, cx| page.focus_danmaku_search(window, cx));
     });
-    cx.run_until_parked();
+}
+
+/// Give the page a candidate list, which is what a finished search leaves.
+fn load_candidates(
+    page: &Entity<PlaybackPage>,
+    selection: Option<i64>,
+    cx: &mut VisualTestContext,
+) {
+    cx.update(|_, cx| {
+        page.update(cx, |page, cx| {
+            page.danmaku.matches_loaded(candidates(), selection);
+            cx.notify();
+        });
+    });
+}
+
+/// Apply settings from inside the page, the way the panel buttons do.
+fn apply(page: &Entity<PlaybackPage>, settings: DanmakuSettings, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        page.update(cx, |page, cx| {
+            page.apply_danmaku_settings(settings, cx);
+        });
+    });
 }
 
 /// Settings that leave the overlay on screen, the way the panel's "显示"
@@ -117,10 +152,10 @@ fn closing_the_panel_returns_the_keyboard_to_the_player(cx: &mut TestAppContext)
     cx.update(|window, cx| {
         page.update(cx, |page, cx| {
             page.toggle_overlay(PlaybackOverlay::Danmaku, cx);
+            assert!(page.presentation.active_overlay.is_none());
+            let handle = page.presentation.focus_handle.clone();
+            window.focus(&handle, cx);
         });
-        let page_ref = page.read(cx);
-        assert!(page_ref.presentation.active_overlay.is_none());
-        page_ref.presentation.focus_handle.focus(window);
     });
     cx.run_until_parked();
     cx.update(|window, cx| {
@@ -135,10 +170,7 @@ fn closing_the_panel_returns_the_keyboard_to_the_player(cx: &mut TestAppContext)
 #[gpui::test]
 fn every_candidate_is_listed_and_pickable(cx: &mut TestAppContext) {
     let (page, cx) = playback_window(cx);
-    page.update(cx, |page, cx| {
-        page.danmaku.matches_loaded(candidates(), None);
-        cx.notify();
-    });
+    load_candidates(&page, None, cx);
     open_panel(&page, cx);
     assert!(
         cx.debug_bounds("playback-danmaku-matches").is_some(),
@@ -157,10 +189,7 @@ fn every_candidate_is_listed_and_pickable(cx: &mut TestAppContext) {
 #[gpui::test]
 fn picking_a_row_selects_that_candidate(cx: &mut TestAppContext) {
     let (page, cx) = playback_window(cx);
-    page.update(cx, |page, cx| {
-        page.danmaku.matches_loaded(candidates(), Some(11));
-        cx.notify();
-    });
+    load_candidates(&page, Some(11), cx);
     open_panel(&page, cx);
     let row = cx
         .debug_bounds("playback-danmaku-match-episode-12")
@@ -178,15 +207,14 @@ fn picking_a_row_selects_that_candidate(cx: &mut TestAppContext) {
 #[gpui::test]
 fn hiding_keeps_the_candidates_and_showing_reloads_the_pick(cx: &mut TestAppContext) {
     let (page, cx) = playback_window(cx);
-    page.update(cx, |page, cx| {
-        page.danmaku.matches_loaded(candidates(), Some(12));
-        cx.notify();
-    });
+    load_candidates(&page, Some(12), cx);
     open_panel(&page, cx);
 
     // Hide: the track goes away, the candidate list stays so showing the
     // overlay again needs no new search.
-    page.update(cx, |page, cx| page.drop_danmaku_track());
+    cx.update(|_, cx| {
+        page.update(cx, |page, cx| page.drop_danmaku_track());
+    });
     page.read_with(cx, |page, _| {
         assert!(page.danmaku.track().is_none(), "the track is dropped");
         assert_eq!(page.danmaku.matches().len(), 3, "candidates survive");
@@ -195,12 +223,7 @@ fn hiding_keeps_the_candidates_and_showing_reloads_the_pick(cx: &mut TestAppCont
 
     // Show: re-attach the same candidate rather than the first one, so a
     // switched episode stays switched.
-    page.update(cx, |page, cx| {
-        page.apply_danmaku_settings(overlay_shown(), cx);
-        // Park the page the way the real "显示" button does: the reload starts
-        // a fetch instead of resolving synchronously.
-        cx.spawn(async move |_page, _cx| {}).detach();
-    });
+    apply(&page, overlay_shown(), cx);
     page.read_with(cx, |page, _| {
         assert!(
             page.danmaku.is_loading(),
@@ -213,16 +236,11 @@ fn hiding_keeps_the_candidates_and_showing_reloads_the_pick(cx: &mut TestAppCont
 #[gpui::test]
 fn showing_the_overlay_without_a_pick_reloads_the_first_candidate(cx: &mut TestAppContext) {
     let (page, cx) = playback_window(cx);
-    page.update(cx, |page, cx| {
-        page.danmaku.matches_loaded(candidates(), None);
-        cx.notify();
-    });
+    load_candidates(&page, None, cx);
     page.read_with(cx, |page, _| {
         assert_eq!(page.danmaku.first_candidate(), Some(11));
     });
-    page.update(cx, |page, cx| {
-        page.apply_danmaku_settings(overlay_shown(), cx);
-    });
+    apply(&page, overlay_shown(), cx);
     page.read_with(cx, |page, _| {
         assert_eq!(
             page.danmaku.selected(),
@@ -244,15 +262,10 @@ fn a_stale_pick_falls_back_to_the_first_candidate(cx: &mut TestAppContext) {
 #[gpui::test]
 fn hiding_the_overlay_clears_what_is_on_screen(cx: &mut TestAppContext) {
     let (page, cx) = playback_window(cx);
-    page.update(cx, |page, cx| {
-        page.danmaku.matches_loaded(candidates(), Some(12));
-        cx.notify();
-    });
+    load_candidates(&page, Some(12), cx);
     open_panel(&page, cx);
 
-    page.update(cx, |page, cx| {
-        page.apply_danmaku_settings(overlay_hidden(), cx);
-    });
+    apply(&page, overlay_hidden(), cx);
     page.read_with(cx, |page, _| {
         assert!(page.danmaku.track().is_none(), "nothing is drawn");
         assert_eq!(page.danmaku.matches().len(), 3, "the list is kept");
@@ -263,10 +276,7 @@ fn hiding_the_overlay_clears_what_is_on_screen(cx: &mut TestAppContext) {
 #[gpui::test]
 fn candidates_without_a_track_still_render_the_panel(cx: &mut TestAppContext) {
     let (page, cx) = playback_window(cx);
-    page.update(cx, |page, cx| {
-        page.danmaku.matches_loaded(candidates(), Some(12));
-        cx.notify();
-    });
+    load_candidates(&page, Some(12), cx);
     open_panel(&page, cx);
     assert!(
         cx.debug_bounds(DANMAKU_PANEL_ID).is_some(),
@@ -285,10 +295,12 @@ fn candidates_without_a_track_still_render_the_panel(cx: &mut TestAppContext) {
 #[gpui::test]
 fn an_empty_track_still_reports_candidates(cx: &mut TestAppContext) {
     let (page, cx) = playback_window(cx);
-    page.update(cx, |page, cx| {
-        page.danmaku
-            .loaded_selection(candidates(), 12, DanmakuTrack::default());
-        cx.notify();
+    cx.update(|_, cx| {
+        page.update(cx, |page, cx| {
+            page.danmaku
+                .loaded_selection(candidates(), 12, DanmakuTrack::default());
+            cx.notify();
+        });
     });
     open_panel(&page, cx);
     page.read_with(cx, |page, _| {
