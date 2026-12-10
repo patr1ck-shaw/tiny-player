@@ -113,16 +113,6 @@ fn lane_free_at(state: &LaneState, travel: f64, video: f64, gap: f64) -> f64 {
     state.start + travel * (state.width + gap) / (video + state.width).max(f64::MIN_POSITIVE)
 }
 
-/// `NEG_INFINITY` for a free lane. The gap keeps consecutive comments from
-/// touching, and it is measured in the same travel clock that draws them, so a
-/// comment deferred to this instant never covers the one before it.
-fn lane_free_at(state: &LaneState, travel: f64, video: f64, gap: f64) -> f64 {
-    if !state.busy {
-        return f64::NEG_INFINITY;
-    }
-    state.start + travel * (state.width + gap) / (video + state.width).max(f64::MIN_POSITIVE)
-}
-///
 /// The start is normally the comment's own moment. A comment that arrives while
 /// every lane is still busy is pushed back to when the lane it picked frees up,
 /// and that pushed-back start is what the caller uses to draw it, otherwise the
@@ -656,24 +646,6 @@ mod tests {
     }
 
     #[test]
-    fn a_lane_is_free_once_its_comment_has_left_the_picture() {
-        let mut settings = settings(true);
-        settings.max_lanes = 1;
-        let first = comment(10.0, "aaaa", DanmakuMode::Scroll);
-        // Long after the tail of the first comment crossed the left edge, but
-        // still inside its travel time, the single lane must accept a second
-        // comment on time instead of holding it back or dropping it.
-        let due = 10.0 + f64::from(settings.travel_seconds()) * 0.8;
-        let second = comment(due, "bbbb", DanmakuMode::Scroll);
-        let placed = layout(&[&first, &second], due, &settings, 1200.0, 600.0);
-        let shown = placed
-            .iter()
-            .find(|item| item.text.as_ref() == "bbbb")
-            .expect("the second comment should be on screen");
-        assert_eq!(shown.time_seconds, due);
-        assert_eq!(shown.left, 1200.0);
-    }
-
     #[test]
     fn a_lane_is_free_once_its_comment_has_left_the_picture() {
         let mut settings = settings(true);
