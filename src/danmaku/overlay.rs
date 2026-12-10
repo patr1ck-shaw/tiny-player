@@ -60,6 +60,18 @@ pub(crate) fn fixed_top_band_height(video_height: f32, font_size: f32) -> f32 {
     (video_height * FIXED_TOP_BAND_FRACTION).max(lane_height(font_size))
 }
 
+/// Lanes that fit between `top` and `video_height - bottom` pixels.
+pub(crate) fn lane_count_within(video_height: f32, font_size: f32, top: f32, bottom: f32) -> usize {
+    let usable = video_height - top - bottom;
+    let height = lane_height(font_size);
+    if usable.is_finite() && usable >= height && height > 0.0 {
+        return ((usable / height).floor() as usize).clamp(1, 24);
+    }
+    // Too short for even one row: still reserve a single lane so a tiny embed
+    // window keeps showing comments instead of losing them.
+    1
+}
+
 /// Place every comment that should be visible at `position_seconds`.
 pub(crate) fn layout(
     comments: &[&DanmakuComment],
