@@ -664,4 +664,3 @@ mod tests {
         assert!(placed[0].left < 0.0);
     }
 }
-
