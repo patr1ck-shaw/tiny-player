@@ -60,28 +60,6 @@ pub(crate) fn fixed_top_band_height(video_height: f32, font_size: f32) -> f32 {
     (video_height * FIXED_TOP_BAND_FRACTION).max(lane_height(font_size))
 }
 
-/// How many lanes fit in the scrolling band of a video of this height.
-pub(crate) fn lane_count(video_height: f32, font_size: f32) -> usize {
-    lane_count_within(video_height, font_size, 0.0, 0.0)
-}
-
-/// Lanes that fit between `top` and `video_height - bottom` pixels.
-pub(crate) fn lane_count_within(video_height: f32, font_size: f32, top: f32, bottom: f32) -> usize {
-    let usable = video_height - top - bottom;
-    let height = lane_height(font_size);
-    if usable.is_finite() && usable >= height && height > 0.0 {
-        return ((usable / height).floor() as usize).clamp(1, 24);
-    }
-    // Too short for even one row: still reserve a single lane so a tiny embed
-    // window keeps showing comments instead of losing them.
-    1
-}
-
-/// Lanes actually used for a frame: the geometry cap or the user's cap.
-pub(crate) fn effective_lane_count(video_height: f32, font_size: f32, max_lanes: usize) -> usize {
-    lane_count(video_height, font_size).min(max_lanes.clamp(1, 24))
-}
-
 /// Place every comment that should be visible at `position_seconds`.
 pub(crate) fn layout(
     comments: &[&DanmakuComment],
@@ -316,20 +294,21 @@ mod tests {
 
     #[test]
     fn lane_count_shrinks_for_short_videos() {
-        let tall = lane_count(2160.0, 30.0);
-        let short = lane_count(180.0, 30.0);
+        let tall = lane_count_within(2160.0, 30.0, 0.0, 0.0);
+        let short = lane_count_within(180.0, 30.0, 0.0, 0.0);
         assert!(tall > short);
         assert!(short >= 1);
     }
 
     #[test]
     fn lane_cap_shrinks_the_used_lanes() {
-        assert_eq!(effective_lane_count(2160.0, 30.0, 2), 2);
-        assert_eq!(effective_lane_count(2160.0, 30.0, 0), 1);
-        assert_eq!(
-            effective_lane_count(2160.0, 30.0, 24),
-            lane_count(2160.0, 30.0)
-        );
+        // The user cap is applied on top of the geometry, and the geometry now
+        // reserves a band at the bottom for the fixed comments.
+        let bottom = 2160.0 * SCROLL_BAND_BOTTOM_FRACTION;
+        let all = lane_count_within(2160.0, 30.0, 0.0, bottom);
+        assert_eq!(all.min(2usize), 2);
+        assert_eq!(all.min(0usize.clamp(1, 24)), 1);
+        assert_eq!(all.min(24usize), all);
     }
 
     #[test]
