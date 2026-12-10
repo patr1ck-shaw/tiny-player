@@ -276,8 +276,6 @@ fn place_one(plan: &mut LanePlan, text: &str, due: f64) -> (usize, f64) {
     (lane, start)
 }
 
-
-
 /// The lane plan of a frame, kept so the next frame can continue from it.
 ///
 /// Replaying lanes from the start of the episode is what made a long episode
@@ -408,7 +406,13 @@ pub(crate) fn layout(
         || !position_seconds.is_finite()
     {
         plan.lanes.clear();
-        return (Vec::new(), DrawHistory { position: 0.0, plan });
+        return (
+            Vec::new(),
+            DrawHistory {
+                position: 0.0,
+                plan,
+            },
+        );
     }
 
     let height = lane_height(font_size);
@@ -926,15 +930,27 @@ mod tests {
 
         let mut scroll_only = settings(true);
         scroll_only.area = super::super::settings::DanmakuArea::ScrollOnly;
-        assert!(layout(&[&top], 10.5, &scroll_only, 1000.0, 500.0, None).0.is_empty());
+        assert!(
+            layout(&[&top], 10.5, &scroll_only, 1000.0, 500.0, None)
+                .0
+                .is_empty()
+        );
     }
 
     #[test]
     fn layout_is_empty_for_degenerate_bounds() {
         let settings = settings(true);
         let comment = comment(1.0, "x", DanmakuMode::Scroll);
-        assert!(layout(&[&comment], 1.0, &settings, 0.0, 500.0, None).0.is_empty());
-        assert!(layout(&[&comment], 1.0, &settings, 1000.0, 0.0, None).0.is_empty());
+        assert!(
+            layout(&[&comment], 1.0, &settings, 0.0, 500.0, None)
+                .0
+                .is_empty()
+        );
+        assert!(
+            layout(&[&comment], 1.0, &settings, 1000.0, 0.0, None)
+                .0
+                .is_empty()
+        );
     }
 
     #[test]
@@ -963,7 +979,8 @@ mod tests {
             800.0,
             450.0,
             None,
-        ).0;
+        )
+        .0;
         // The comment has scrolled completely off-screen, so nothing is drawn.
         assert!(
             placed.is_empty(),
