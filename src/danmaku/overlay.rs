@@ -512,13 +512,7 @@ mod tests {
     fn comments_older_than_the_window_scroll_off_the_left_edge() {
         let settings = settings(true);
         let stale = comment(10.0, "old", DanmakuMode::Scroll);
-        let placed = layout(
-            &[&stale],
-            10.0 + f64::from(settings.travel_seconds()) + 2.0,
-            &settings,
-            800.0,
-            450.0
-        );
+        let placed = layout(&[&stale], 10.0 + f64::from(settings.travel_seconds()) + 2.0, &settings, 800.0, 450.0);
         // The comment has scrolled completely off-screen, so nothing is drawn.
         assert!(placed.is_empty(), "stale comment should be culled, len={}", placed.len());
     }
