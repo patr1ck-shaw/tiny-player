@@ -517,7 +517,7 @@ mod tests {
             10.0 + f64::from(settings.travel_seconds()) + 2.0,
             &settings,
             800.0,
-            450.0,
+            450.0
         );
         // The comment has scrolled completely off-screen, so nothing is drawn.
         assert!(placed.is_empty(), "stale comment should be culled, len={}", placed.len());
