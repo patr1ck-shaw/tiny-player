@@ -94,37 +94,54 @@ pub(crate) fn lane_count_within(video_height: f32, font_size: f32, top: f32, bot
     1
 }
 
-/// How long a scrolling comment keeps its lane: from the moment it enters the
-/// right edge to the moment its tail has crossed the left edge.
-///
-/// Waiting for the whole travel would hold the lane empty for most of a second
-/// after nothing is drawn on it any more, which is what made a dense stretch of
-/// comments look like it had lost every other lane.
-fn scroll_span(width: f64, video_width: f64, travel: f64) -> f64 {
-    travel * (width / (width + video_width)).clamp(0.0, 1.0)
+/// How long a scrolling comment keeps its lane: the whole travel, because the
+/// lane is only truly free once the tail has crossed the left edge.
+fn lane_span(travel: f64) -> f64 {
+    travel.max(f64::MIN_POSITIVE)
 }
 
-/// Whether the comment on a lane has its tail clear of the right edge by a gap
-/// at `now`, which is what lets the next comment enter the same lane.
-fn lane_lead_cleared(state: &LaneState, now: f64, video: f64, gap: f64) -> bool {
+/// When the comment on a lane has moved far enough left for the next one to
+/// enter behind it, in seconds.
+///
+/// `NEG_INFINITY` for a free lane. The gap keeps consecutive comments from
+/// touching, and it is measured in the same travel clock that draws them, so a
+/// comment deferred to this instant never covers the one before it.
+fn lane_free_at(state: &LaneState, travel: f64, video: f64, gap: f64) -> f64 {
     if !state.busy {
-        return true;
+        return f64::NEG_INFINITY;
     }
-    let progress = scroll_progress(state, now);
-    let left = video - progress * (video + state.width);
-    let tail = left + state.width;
-    tail + gap <= video
+    state.start + travel * (state.width + gap) / (video + state.width).max(f64::MIN_POSITIVE)
 }
 
-/// How much of its travel the comment on a lane has covered at `now`.
-///
-/// `1.0` means the tail has crossed the left edge and the lane is free again.
-fn scroll_progress(state: &LaneState, now: f64) -> f64 {
+/// `NEG_INFINITY` for a free lane. The gap keeps consecutive comments from
+/// touching, and it is measured in the same travel clock that draws them, so a
+/// comment deferred to this instant never covers the one before it.
+fn lane_free_at(state: &LaneState, travel: f64, video: f64, gap: f64) -> f64 {
     if !state.busy {
-        return 1.0;
+        return f64::NEG_INFINITY;
     }
-    let elapsed = (now - state.start).max(0.0);
-    (elapsed / state.span.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0)
+    state.start + travel * (state.width + gap) / (video + state.width).max(f64::MIN_POSITIVE)
+}
+///
+/// The start is normally the comment's own moment. A comment that arrives while
+/// every lane is still busy is pushed back to when the lane it picked frees up,
+/// and that pushed-back start is what the caller uses to draw it, otherwise the
+/// comment would jump to a slot it does not own yet and cover its neighbour.
+#[derive(Clone, Copy, Debug)]
+struct Assigned {
+    /// `usize::MAX` when the comment had to be dropped because the wait was
+    /// longer than the burst allowance.
+    lane: usize,
+    start: f64,
+}
+
+impl Assigned {
+    fn dropped() -> Self {
+        Self {
+            lane: usize::MAX,
+            start: 0.0,
+        }
+    }
 }
 
 /// One scrolling lane while rows are assigned.
@@ -162,7 +179,7 @@ fn assign_rows(
     lanes: usize,
     fixed_lanes: usize,
     font_size: f32,
-) -> Vec<usize> {
+) -> Vec<Assigned> {
     let lane_total = lanes.max(1);
     let video = f64::from(video_width.max(1.0));
     // Comments keep a gap from each other, whichever measure is larger.
@@ -176,56 +193,47 @@ fn assign_rows(
         match comment.mode {
             DanmakuMode::Scroll => {
                 let width = f64::from(estimated_text_width(&comment.text, font_size));
-                let desired = comment.time_seconds;
-                // A lane is open when the comment already on it has its tail
-                // clear of the right edge by a gap, or when that comment is
-                // past due and nothing of it is drawn any more.
-                let mut open = None;
-                let mut by_load: Vec<(usize, f64)> = Vec::with_capacity(lane_total);
-                for (index, state) in lane_state.iter().enumerate() {
-                    let drained = scroll_progress(state, desired) >= 1.0;
-                    if !state.busy || drained || lane_lead_cleared(state, desired, video, gap) {
-                        open = Some(index);
-                        break;
-                    }
-                    by_load.push((index, state.start));
+                let due = comment.time_seconds;
+                // The lane that frees up first is the one the comment belongs
+                // on. A free lane frees up immediately, so a quiet frame keeps
+                // assigning rows from the top down as it always did.
+                let (lane, free_at) = lane_state
+                    .iter()
+                    .enumerate()
+                    .map(|(index, state)| (index, lane_free_at(state, travel, video, gap)))
+                    .min_by(|left, right| left.1.total_cmp(&right.1))
+                    .unwrap_or((0, f64::NEG_INFINITY));
+                // A comment that would have to wait longer than the burst
+                // allowance is dropped rather than drawn on top of the comment
+                // that is still there.
+                if free_at > due + MAX_DEFER_SECONDS {
+                    rows.push(Assigned::dropped());
+                    continue;
                 }
-                // Every lane is still drawing its comment: the new one waits for
-                // the lane that started earliest, and only while that wait stays
-                // short. A burst that has to wait longer is dropped instead of
-                // being drawn on top of another comment.
-                let (lane, start) = match open {
-                    Some(index) => (index, desired),
-                    None => {
-                        let (index, started) = by_load
-                            .into_iter()
-                            .min_by(|a, b| a.1.total_cmp(&b.1))
-                            .unwrap_or((0, desired));
-                        if started > desired + MAX_DEFER_SECONDS {
-                            rows.push(usize::MAX);
-                            continue;
-                        }
-                        (index, started.max(desired))
-                    }
-                };
-                let span = scroll_span(width, video, travel);
+                let start = free_at.max(due);
                 lane_state[lane] = LaneState {
                     busy: true,
                     width,
                     start,
-                    span,
+                    span: lane_span(travel),
                 };
-                rows.push(lane);
+                rows.push(Assigned { lane, start });
             }
             DanmakuMode::Top => {
                 let row = fixed_top.min(fixed_lanes.saturating_sub(1));
                 fixed_top = (fixed_top + 1).min(fixed_lanes.saturating_sub(1));
-                rows.push(row);
+                rows.push(Assigned {
+                    lane: row,
+                    start: comment.time_seconds,
+                });
             }
             DanmakuMode::Bottom => {
                 let row = fixed_bottom.min(lane_total.saturating_sub(1));
                 fixed_bottom = (fixed_bottom + 1).min(lane_total.saturating_sub(1));
-                rows.push(row);
+                rows.push(Assigned {
+                    lane: row,
+                    start: comment.time_seconds,
+                });
             }
         }
     }
@@ -291,20 +299,20 @@ pub(crate) fn layout(
 
     let mut placed = Vec::new();
     let rows = assign_rows(comments, video_width, travel, lanes, fixed_lanes, font_size);
-    for (lane, comment) in rows.into_iter().zip(comments.iter()) {
-        if lane == usize::MAX {
+    for (assigned, comment) in rows.into_iter().zip(comments.iter()) {
+        if assigned.lane == usize::MAX {
             continue;
         }
+        let lane = assigned.lane;
         let width = estimated_text_width(&comment.text, font_size);
-        let elapsed = position_seconds - comment.time_seconds;
+        // The moment the comment actually starts moving, which is later than its
+        // own moment when it had to wait for a busy lane.
+        let elapsed = position_seconds - assigned.start;
         if elapsed < 0.0 {
             continue;
         }
         match comment.mode {
             DanmakuMode::Scroll => {
-                if !comment.is_active(position_seconds, travel) {
-                    continue;
-                }
                 let left = travel_position(video_width, width, elapsed, travel);
                 // Nothing of a comment is drawn once its tail has crossed the
                 // left edge, which happens before its travel time runs out; a
@@ -511,7 +519,13 @@ mod tests {
         // Past the visible window of the fixed comment it is gone, so the
         // scrolling lane goes back to the top edge.
         let stale = comment(10.0, "pinned", DanmakuMode::Top);
-        let placed = layout(&[&stale, &scroll], 10.0 + 30.0, &settings, 1920.0, 1080.0);
+        let placed = layout(
+            &[&stale, &scroll],
+            10.0 + FIXED_VISIBLE_SECONDS + 0.5,
+            &settings,
+            1920.0,
+            1080.0,
+        );
         assert_eq!(placed.len(), 1);
         assert!(placed[0].top < band);
     }
@@ -563,11 +577,14 @@ mod tests {
         let mut settings = settings(true);
         settings.max_lanes = 1;
         let first = comment(10.0, "aaaa", DanmakuMode::Scroll);
-        let second = comment(10.05, "bbbb", DanmakuMode::Scroll);
+        let second = comment(10.5, "bbbb", DanmakuMode::Scroll);
         // Both comments share the single lane, but the later one waits for the
-        // first instead of vanishing or landing on top of it.
-        let placed = layout(&[&first, &second], 10.2, &settings, 1200.0, 600.0);
+        // first to clear the right edge instead of landing on top of it.
+        let early = layout(&[&first, &second], 10.2, &settings, 1200.0, 600.0);
+        assert_eq!(early.len(), 1);
+        let placed = layout(&[&first, &second], 12.0, &settings, 1200.0, 600.0);
         assert_eq!(placed.len(), 2);
+        assert_eq!(placed[1].top, placed[0].top);
         assert!(placed[1].left > placed[0].left);
     }
 
@@ -591,10 +608,12 @@ mod tests {
         let mut settings = settings(true);
         settings.max_lanes = 1;
         let first = comment(10.0, "aaaa", DanmakuMode::Scroll);
-        let second = comment(10.01, "bbbb", DanmakuMode::Scroll);
-        // The lane is busy, so the second comment is delayed onto the same lane
-        // and trails the first one instead of overlapping it.
-        let placed = layout(&[&first, &second], 10.05, &settings, 1200.0, 600.0);
+        let second = comment(10.05, "bbbb", DanmakuMode::Scroll);
+        // The lane is still busy, so the second comment is held back until the
+        // first has moved clear and then trails it on the same row.
+        let early = layout(&[&first, &second], 10.05, &settings, 1200.0, 600.0);
+        assert_eq!(early.len(), 1);
+        let placed = layout(&[&first, &second], 10.7, &settings, 1200.0, 600.0);
         assert_eq!(placed.len(), 2);
         assert_eq!(placed[1].top, placed[0].top);
         assert!(placed[1].left > placed[0].left);
@@ -616,11 +635,43 @@ mod tests {
         let settings = settings(true);
         let first = comment(10.0, "aaaa", DanmakuMode::Scroll);
         let second = comment(10.05, "bbbb", DanmakuMode::Scroll);
-        let placed = layout(&[&first, &second], 10.2, &settings, 1200.0, 600.0);
+        // A lane may be reused once the comment on it has cleared the right
+        // edge, so two comments can queue on the same row. What must never
+        // happen is two of them covering each other.
+        let placed = layout(&[&first, &second], 10.9, &settings, 1200.0, 600.0);
         assert_eq!(placed.len(), 2);
-        // Each comment claims its own lane: the one below a lane that is still
-        // occupied instead of waiting on top of the comment already there.
-        assert_ne!(placed[0].top, placed[1].top);
+        for (index, head) in placed.iter().enumerate() {
+            for tail in placed.iter().skip(index + 1) {
+                if (head.top - tail.top).abs() >= f32::EPSILON {
+                    continue;
+                }
+                let head_end = head.left + head.width;
+                let tail_end = tail.left + tail.width;
+                assert!(
+                    head_end <= tail.left || tail_end <= head.left,
+                    "two comments overlapped on the same lane"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_lane_is_free_once_its_comment_has_left_the_picture() {
+        let mut settings = settings(true);
+        settings.max_lanes = 1;
+        let first = comment(10.0, "aaaa", DanmakuMode::Scroll);
+        // Long after the tail of the first comment crossed the left edge, but
+        // still inside its travel time, the single lane must accept a second
+        // comment on time instead of holding it back or dropping it.
+        let due = 10.0 + f64::from(settings.travel_seconds()) * 0.8;
+        let second = comment(due, "bbbb", DanmakuMode::Scroll);
+        let placed = layout(&[&first, &second], due, &settings, 1200.0, 600.0);
+        let shown = placed
+            .iter()
+            .find(|item| item.text.as_ref() == "bbbb")
+            .expect("the second comment should be on screen");
+        assert_eq!(shown.time_seconds, due);
+        assert_eq!(shown.left, 1200.0);
     }
 
     #[test]
