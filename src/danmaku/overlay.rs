@@ -21,8 +21,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Bounds, Hsla, IntoElement, Pixels, SharedString, Styled, TextAlign, canvas, div,
-    point, px, relative, rgba,
+    AnyElement, Bounds, Hsla, InteractiveElement, IntoElement, Pixels, SharedString, Styled,
+    TextAlign, canvas, div, point, px, relative, rgba,
 };
 
 use super::model::{DanmakuComment, DanmakuMode, FIXED_VISIBLE_SECONDS};
@@ -404,10 +404,11 @@ pub(crate) fn render(
                 // needed from the text system.
                 let ring_at = origin + point(px(outline), px(outline));
                 let ring_line =
-                    cx.text_system()
+                    window
+                        .text_system()
                         .shape_line(text.clone(), px(font_size), &ring_runs, None);
                 _ = ring_line.paint(ring_at, line_height, TextAlign::Left, None, window, cx);
-                let line = cx
+                let line = window
                     .text_system()
                     .shape_line(text, px(font_size), &runs, None);
                 _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
@@ -663,3 +664,4 @@ mod tests {
         assert!(placed[0].left < 0.0);
     }
 }
+
