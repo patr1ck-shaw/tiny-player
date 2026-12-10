@@ -94,12 +94,6 @@ pub(crate) fn lane_count_within(video_height: f32, font_size: f32, top: f32, bot
     1
 }
 
-/// How long a scrolling comment keeps its lane: the whole travel, because the
-/// lane is only truly free once the tail has crossed the left edge.
-fn lane_span(travel: f64) -> f64 {
-    travel.max(f64::MIN_POSITIVE)
-}
-
 /// When the comment on a lane has moved far enough left for the next one to
 /// enter behind it, in seconds.
 ///
@@ -143,8 +137,6 @@ struct LaneState {
     width: f64,
     /// Draw time of the comment now on this lane, in seconds.
     start: f64,
-    /// How long that comment stays on screen.
-    span: f64,
 }
 
 impl LaneState {
@@ -153,7 +145,6 @@ impl LaneState {
             busy: false,
             width: 0.0,
             start: f64::NEG_INFINITY,
-            span: 0.0,
         }
     }
 }
@@ -205,7 +196,6 @@ fn assign_rows(
                     busy: true,
                     width,
                     start,
-                    span: lane_span(travel),
                 };
                 rows.push(Assigned { lane, start });
             }
@@ -645,7 +635,6 @@ mod tests {
         }
     }
 
-    #[test]
     #[test]
     fn a_lane_is_free_once_its_comment_has_left_the_picture() {
         let mut settings = settings(true);
