@@ -66,12 +66,7 @@ pub(crate) fn lane_count(video_height: f32, font_size: f32) -> usize {
 }
 
 /// Lanes that fit between `top` and `video_height - bottom` pixels.
-pub(crate) fn lane_count_within(
-    video_height: f32,
-    font_size: f32,
-    top: f32,
-    bottom: f32,
-) -> usize {
+pub(crate) fn lane_count_within(video_height: f32, font_size: f32, top: f32, bottom: f32) -> usize {
     let usable = video_height - top - bottom;
     let height = lane_height(font_size);
     if usable.is_finite() && usable >= height && height > 0.0 {
@@ -133,7 +128,7 @@ pub(crate) fn layout(
     } else {
         lane_count_within(video_height, font_size, 0.0, 0.0)
     }
-        .min(settings.lane_limit());
+    .min(settings.lane_limit());
 
     // Lane release bookkeeping: a lane becomes reusable once the comment in
     // it has fully entered the frame plus a small safety gap.
