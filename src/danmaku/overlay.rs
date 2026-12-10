@@ -689,7 +689,13 @@ mod tests {
             450.0,
         );
         // The comment has scrolled completely off-screen, so nothing is drawn.
-        assert!(placed.is_empty(), "stale comment should be culled, len={}", placed.len());
+        assert!(
+            placed.is_empty(),
+            "stale comment should be culled, len={}",
+            placed.len()
+        );
     }
 }
+
+
 
