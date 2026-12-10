@@ -4,12 +4,25 @@
 //! tested without a window: comments are placed on horizontal lanes, one
 //! comment per lane at a time, and move right to left as the position
 //! advances.
+//!
+//! Two rules keep a dense frame honest:
+//!
+//! * A comment only occupies a lane when it is actually *visible*: a scrolling
+//!   comment is culled once it has fully crossed the frame, which normally
+//!   happens before its travel time runs out, so a lane is released as soon as
+//!   nothing is drawn on it any more.
+//! * A comment that finds every lane busy is pushed back in time until a lane
+//!   frees up, instead of being drawn on top of the comment already there.
+//!
+//! Because the pushed-back start is what later comments are measured against,
+//! the lane of every comment is fixed by the moment it enters the frame: seeking
+//! to a position replays the same assignment instead of inventing a new one.
 
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Bounds, InteractiveElement, IntoElement, ParentElement, Pixels, Styled, div, px,
-    relative, rgba,
+    AnyElement, Bounds, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    Styled, TextAlign, canvas, div, point, px, relative, rgba,
 };
 
 use super::model::{DanmakuComment, DanmakuMode, FIXED_VISIBLE_SECONDS};
@@ -43,6 +56,15 @@ const SCROLL_BAND_TOP_FRACTION: f32 = 0.01;
 const SCROLL_BAND_BOTTOM_FRACTION: f32 = 0.08;
 /// Fraction of the video height the fixed (top) comment band may claim.
 const FIXED_TOP_BAND_FRACTION: f32 = 0.4;
+/// Gap left between two comments that share a lane, in video widths.
+const LANE_GAP_FRACTION: f32 = 0.02;
+/// Gap left between two comments that share a lane, in font sizes.
+const LANE_GAP_FONT_FRACTION: f32 = 0.5;
+/// How long one comment may be pushed back waiting for a lane, in seconds.
+///
+/// Only reached when a whole burst arrives while every lane is busy; after that
+/// the comment is dropped rather than drawn on top of another one.
+const MAX_DEFER_SECONDS: f64 = 2.0;
 
 /// Estimated rendered width of a comment, in pixels.
 pub(crate) fn estimated_text_width(text: &str, font_size: f32) -> f32 {
@@ -61,7 +83,12 @@ pub(crate) fn fixed_top_band_height(video_height: f32, font_size: f32) -> f32 {
 }
 
 /// Lanes that fit between `top` and `video_height - bottom` pixels.
-pub(crate) fn lane_count_within(video_height: f32, font_size: f32, top: f32, bottom: f32) -> usize {
+pub(crate) fn lane_count_within(
+    video_height: f32,
+    font_size: f32,
+    top: f32,
+    bottom: f32,
+) -> usize {
     let usable = video_height - top - bottom;
     let height = lane_height(font_size);
     if usable.is_finite() && usable >= height && height > 0.0 {
@@ -70,6 +97,148 @@ pub(crate) fn lane_count_within(video_height: f32, font_size: f32, top: f32, bot
     // Too short for even one row: still reserve a single lane so a tiny embed
     // window keeps showing comments instead of losing them.
     1
+}
+
+/// When a scrolling comment is on screen: it becomes visible as it enters the
+/// right edge and is culled once its own width has crossed the frame.
+///
+/// It never stays up as long as a full travel when the frame is much wider than
+/// the comment, which is what keeps a lane from accepting a comment while the
+/// previous one is still drawn.
+fn scroll_span(width: f64, video_width: f64, travel: f64) -> f64 {
+    travel * (width / (width + video_width)).clamp(0.0, 1.0)
+}
+
+/// Whether the comment on a lane has its tail clear of the right edge by a gap
+/// at `now`, which is what lets the next comment enter the same lane.
+fn lane_lead_cleared(state: &LaneState, now: f64, video: f64, gap: f64) -> bool {
+    if !state.busy {
+        return true;
+    }
+    let elapsed = (now - state.start).max(0.0);
+    let progress = (elapsed / state.span.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+    let left = video - progress * (video + state.width);
+    let tail = left + state.width;
+    tail + gap <= video || progress >= 1.0
+}
+
+/// One scrolling lane while rows are assigned.
+#[derive(Clone, Copy, Debug)]
+struct LaneState {
+    /// `true` while something occupies the lane.
+    busy: bool,
+    /// Width of the comment now on this lane, in pixels.
+    width: f64,
+    /// Draw time of the comment now on this lane, in seconds.
+    start: f64,
+    /// How long that comment stays on screen.
+    span: f64,
+}
+
+impl LaneState {
+    fn free() -> Self {
+        Self {
+            busy: false,
+            width: 0.0,
+            start: f64::NEG_INFINITY,
+            span: 0.0,
+        }
+    }
+
+    /// When this lane becomes free, in seconds.
+    fn free_at(&self) -> f64 {
+        if self.busy {
+            self.start + self.span
+        } else {
+            f64::NEG_INFINITY
+        }
+    }
+}
+
+/// Rows for the comments that are on screen at `position_seconds`.
+///
+/// Walks the scrolling bands from the front instead of from the visible window,
+/// so the row of a comment never depends on where the caller started looking.
+fn assign_rows(
+    comments: &[&DanmakuComment],
+    video_width: f32,
+    travel: f64,
+    lanes: usize,
+    fixed_lanes: usize,
+    font_size: f32,
+) -> Vec<usize> {
+    let lane_total = lanes.max(1);
+    let video = f64::from(video_width.max(1.0));
+    // Comments keep a gap from each other, whichever measure is larger.
+    let gap = f64::from(
+        (video_width * LANE_GAP_FRACTION).max(font_size * LANE_GAP_FONT_FRACTION),
+    );
+    let mut lane_state = vec![LaneState::free(); lane_total];
+    let mut fixed_top = 0usize;
+    let mut fixed_bottom = 0usize;
+    let mut rows = Vec::with_capacity(comments.len());
+
+    for comment in comments {
+        match comment.mode {
+            DanmakuMode::Scroll => {
+                let width = f64::from(estimated_text_width(&comment.text, font_size));
+                let desired = comment.time_seconds;
+                // Find the lane that is free at the moment the comment is due,
+                // accounting for the tail of whatever is on it, and the lane
+                // that frees up soonest when none is.
+                let mut lane = None;
+                let mut soonest: Option<(usize, f64)> = None;
+                for (index, state) in lane_state.iter().enumerate() {
+                    if lane_lead_cleared(state, desired, video, gap) {
+                        lane = Some(index);
+                        break;
+                    }
+                    let free_at = state.free_at();
+                    if soonest.map_or(true, |(_, best)| free_at < best) {
+                        soonest = Some((index, free_at));
+                    }
+                }
+                let (lane, start) = match lane {
+                    Some(index) => (index, desired),
+                    None => {
+                        let (index, free_at) = soonest.unwrap_or((0, desired));
+                        if free_at > desired + MAX_DEFER_SECONDS {
+                            rows.push(usize::MAX);
+                            continue;
+                        }
+                        (index, free_at.max(desired))
+                    }
+                };
+                let span = scroll_span(width, video, travel);
+                lane_state[lane] = LaneState {
+                    busy: true,
+                    width,
+                    start,
+                    span,
+                };
+                rows.push(lane);
+            }
+            DanmakuMode::Top => {
+                let row = fixed_top.min(fixed_lanes.saturating_sub(1));
+                fixed_top = (fixed_top + 1).min(fixed_lanes.saturating_sub(1));
+                rows.push(row);
+            }
+            DanmakuMode::Bottom => {
+                let row = fixed_bottom.min(lane_total.saturating_sub(1));
+                fixed_bottom = (fixed_bottom + 1).min(lane_total.saturating_sub(1));
+                rows.push(row);
+            }
+        }
+    }
+
+    rows
+}
+
+/// Horizontal offset at which a comment of `width` pixels sits `elapsed`
+/// seconds after it entered the frame.
+fn travel_position(video_width: f32, width: f32, elapsed: f64, travel: f64) -> f64 {
+    let progress = (elapsed / travel.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+    f64::from(video_width) - progress * f64::from(video_width + width)
 }
 
 /// Place every comment that should be visible at `position_seconds`.
@@ -85,6 +254,7 @@ pub(crate) fn layout(
         || !video_height.is_finite()
         || video_width <= 0.0
         || video_height <= 0.0
+        || !position_seconds.is_finite()
     {
         return Vec::new();
     }
@@ -113,76 +283,47 @@ pub(crate) fn layout(
         .min(settings.lane_limit());
     // Top fixed comments are limited to the rows between the top edge and the
     // first scrolling lane, so the two bands can never overlap.
-    let top_band_lanes = if has_fixed_top {
+    let fixed_lanes = if has_fixed_top {
         lane_count_within(video_height, font_size, 0.0, video_height - band_top)
     } else {
         lane_count_within(video_height, font_size, 0.0, 0.0)
     }
     .min(settings.lane_limit());
 
-    // Lane release bookkeeping: a lane becomes reusable once the comment in
-    // it has fully entered the frame plus a small safety gap.
-    let mut lane_free_at = vec![f64::NEG_INFINITY; lanes];
     let mut placed = Vec::new();
-    let mut fixed_top = 0usize;
-    let mut fixed_bottom = 0usize;
-
-    // `comments` arrive in playback order, which keeps lane assignment stable
-    // across frames for the same position.
-    for comment in comments {
+    let rows = assign_rows(comments, video_width, travel, lanes, fixed_lanes, font_size);
+    for (lane, comment) in rows.into_iter().zip(comments.iter()) {
+        if lane == usize::MAX {
+            continue;
+        }
         let width = estimated_text_width(&comment.text, font_size);
-        let travel_width = f64::from(video_width.max(1.0) + width);
         let elapsed = position_seconds - comment.time_seconds;
         if elapsed < 0.0 {
             continue;
         }
-
         match comment.mode {
             DanmakuMode::Scroll => {
-                let mut lane = None;
-                for (index, free_at) in lane_free_at.iter().enumerate() {
-                    if *free_at <= comment.time_seconds {
-                        lane = Some(index);
-                        break;
-                    }
+                if !comment.is_active(position_seconds, travel) {
+                    continue;
                 }
-                let lane = lane.unwrap_or_else(|| {
-                    // Every lane is still busy: the comment arrives late on the
-                    // first free one instead of being dropped for the rest of
-                    // the playthrough, which used to leave quiet gaps.
-                    lane_free_at
-                        .iter()
-                        .enumerate()
-                        .min_by(|left, right| left.1.total_cmp(right.1))
-                        .map(|(index, _)| index)
-                        .unwrap_or(0)
-                });
-                // Keep the lane busy until this comment has completely cleared
-                // the right edge plus a gap so consecutive comments never touch.
-                let enter_seconds = travel * f64::from(width) / travel_width.max(1.0);
-                lane_free_at[lane] = comment.time_seconds + enter_seconds.max(0.4);
-                let progress = (elapsed / travel).clamp(0.0, 1.0) as f32;
-                let left = video_width - progress * (video_width + width);
+                let left = travel_position(video_width, width, elapsed, travel);
+                // Once the tail has crossed the left edge nothing of the
+                // comment is drawn any more, so it must not keep the lane.
+                if left + f64::from(width) <= 0.0 {
+                    continue;
+                }
                 placed.push(PlacedDanmaku {
                     text: comment.text.clone(),
                     color: comment.color,
                     width,
                     time_seconds: comment.time_seconds,
-                    left,
+                    left: left as f32,
                     top: band_top + height * lane as f32,
                 });
             }
-            DanmakuMode::Top if settings.area.draws_fixed() => {
-                // Fixed comments hug the very top of the picture; they are not
-                // pushed down to the scrolling band, which is what used to leave
-                // the first rows of the frame empty. They also leave once their
-                // fixed window is over instead of lingering for a full travel.
+            DanmakuMode::Top if fixed_band > 0.0 => {
                 if elapsed >= FIXED_VISIBLE_SECONDS {
                     continue;
-                }
-                let top = height * fixed_top as f32;
-                if fixed_top + 1 < top_band_lanes {
-                    fixed_top += 1;
                 }
                 placed.push(PlacedDanmaku {
                     text: comment.text.clone(),
@@ -190,18 +331,12 @@ pub(crate) fn layout(
                     width,
                     time_seconds: comment.time_seconds,
                     left: (video_width - width).max(0.0) * 0.5,
-                    top,
+                    top: height * lane as f32,
                 });
             }
-            DanmakuMode::Bottom if settings.area.draws_fixed() => {
-                // Same fixed window as the top band: a bottom comment lives for
-                // a few seconds and then frees its row for the next one.
+            DanmakuMode::Bottom if fixed_band > 0.0 => {
                 if elapsed >= FIXED_VISIBLE_SECONDS {
                     continue;
-                }
-                let top = video_height - bottom_margin - height * (fixed_bottom + 1) as f32;
-                if fixed_bottom + 1 < lanes {
-                    fixed_bottom += 1;
                 }
                 placed.push(PlacedDanmaku {
                     text: comment.text.clone(),
@@ -209,7 +344,7 @@ pub(crate) fn layout(
                     width,
                     time_seconds: comment.time_seconds,
                     left: (video_width - width).max(0.0) * 0.5,
-                    top,
+                    top: video_height - bottom_margin - height * (lane + 1) as f32,
                 });
             }
             _ => {}
@@ -243,45 +378,71 @@ pub(crate) fn render(
     let font_size = settings.font_size(height);
     let alpha = settings.alpha();
     let outline = (font_size * 0.06).max(1.0);
+    let placed = Arc::new(placed);
 
-    let mut overlay = div()
-        .id("playback-danmaku-overlay")
-        .debug_selector(|| "playback-danmaku-overlay".to_string())
-        .absolute()
-        .left(video_bounds.origin.x)
-        .top(video_bounds.origin.y)
-        .w(video_bounds.size.width)
-        .h(video_bounds.size.height)
-        .overflow_hidden();
-
-    // No per-item element ids: the overlay is repainted every frame, and ids
-    // would make GPUI keep a stateful div per comment and text run. Plain divs
-    // keep a dense frame cheap enough to stay smooth.
-    //
-    // A single text run per comment: the dark ring is a second, offset copy of
-    // the same text underneath the coloured one, so the frame costs two runs
-    // per comment no matter how long the comment is. `children` appends the rows
-    // in place rather than reallocating the container once per comment.
-    overlay = overlay.children(placed.iter().map(|item| {
-        let color = item.color & 0xffffff;
-        let text_color = rgba((color << 8) | u32::from(alpha));
-        div()
-            .absolute()
-            .left(px(item.left))
-            .top(px(item.top))
-            .text_size(px(font_size))
-            .line_height(relative(1.0))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(outline))
-                    .top(px(outline))
-                    .text_color(rgba(u32::from(alpha) << 24))
-                    .child(item.text.to_string()),
-            )
-            .child(div().text_color(text_color).child(item.text.to_string()))
-    }));
-    overlay.into_any_element()
+    // A canvas instead of one div per comment: the child tree keeps the same
+    // size no matter how many comments are on screen, and each comment is
+    // shaped and painted straight into the scene. A div per comment meant a
+    // layout and a text layout for every comment on every frame, which is what
+    // made a dense stretch of comments fall far behind the 60 fps the video
+    // itself runs at.
+    canvas(
+        {
+            let placed = Arc::clone(&placed);
+            move |_, _, _| placed
+        },
+        move |bounds, prepared, window, cx| {
+            let text_system = cx.text_system().clone();
+            let line_height = px(font_size);
+            let mut style = window.text_style();
+            style.font_size = px(font_size).into();
+            style.line_height = relative(1.0);
+            let mut ring = style.clone();
+            ring.color = rgba(u32::from(alpha) << 24);
+            for item in prepared.iter() {
+                let origin = bounds.origin + point(px(item.left), px(item.top));
+                let text: SharedString = SharedString::from(item.text.to_string());
+                let mut run = style.to_run(text.len());
+                run.color = rgba(((item.color & 0xffffff) << 8) | u32::from(alpha));
+                let runs = [run];
+                let ring_runs = [ring.to_run(text.len())];
+                // The dark ring is a second, offset copy of the same text under
+                // the coloured one: two passes per comment, no outline support
+                // needed from the text system.
+                let ring_at = origin + point(px(outline), px(outline));
+                if let Ok(line) =
+                    text_system.shape_line(text.clone(), px(font_size), &ring_runs, None)
+                {
+                    _ = line.paint(
+                        ring_at,
+                        line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                if let Ok(line) =
+                    text_system.shape_line(text, px(font_size), &runs, None)
+                {
+                    _ = line.paint(
+                        origin,
+                        line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+            }
+        },
+    )
+    .absolute()
+    .left(video_bounds.origin.x)
+    .top(video_bounds.origin.y)
+    .w(video_bounds.size.width)
+    .h(video_bounds.size.height)
+    .into_any_element()
 }
 
 #[cfg(test)]
@@ -418,8 +579,8 @@ mod tests {
         settings.max_lanes = 1;
         let first = comment(10.0, "aaaa", DanmakuMode::Scroll);
         let second = comment(10.05, "bbbb", DanmakuMode::Scroll);
-        // Both comments share the single lane, but the later one sits behind
-        // the earlier one instead of vanishing.
+        // Both comments share the single lane, but the later one waits for the
+        // first instead of vanishing or landing on top of it.
         let placed = layout(&[&first, &second], 10.2, &settings, 1200.0, 600.0);
         assert_eq!(placed.len(), 2);
         assert!(placed[1].left > placed[0].left);
