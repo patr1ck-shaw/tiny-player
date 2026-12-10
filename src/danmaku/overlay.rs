@@ -83,12 +83,7 @@ pub(crate) fn fixed_top_band_height(video_height: f32, font_size: f32) -> f32 {
 }
 
 /// Lanes that fit between `top` and `video_height - bottom` pixels.
-pub(crate) fn lane_count_within(
-    video_height: f32,
-    font_size: f32,
-    top: f32,
-    bottom: f32,
-) -> usize {
+pub(crate) fn lane_count_within(video_height: f32, font_size: f32, top: f32, bottom: f32) -> usize {
     let usable = video_height - top - bottom;
     let height = lane_height(font_size);
     if usable.is_finite() && usable >= height && height > 0.0 {
@@ -170,9 +165,7 @@ fn assign_rows(
     let lane_total = lanes.max(1);
     let video = f64::from(video_width.max(1.0));
     // Comments keep a gap from each other, whichever measure is larger.
-    let gap = f64::from(
-        (video_width * LANE_GAP_FRACTION).max(font_size * LANE_GAP_FONT_FRACTION),
-    );
+    let gap = f64::from((video_width * LANE_GAP_FRACTION).max(font_size * LANE_GAP_FONT_FRACTION));
     let mut lane_state = vec![LaneState::free(); lane_total];
     let mut fixed_top = 0usize;
     let mut fixed_bottom = 0usize;
@@ -413,26 +406,10 @@ pub(crate) fn render(
                 if let Ok(line) =
                     text_system.shape_line(text.clone(), px(font_size), &ring_runs, None)
                 {
-                    _ = line.paint(
-                        ring_at,
-                        line_height,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
+                    _ = line.paint(ring_at, line_height, TextAlign::Left, None, window, cx);
                 }
-                if let Ok(line) =
-                    text_system.shape_line(text, px(font_size), &runs, None)
-                {
-                    _ = line.paint(
-                        origin,
-                        line_height,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
+                if let Ok(line) = text_system.shape_line(text, px(font_size), &runs, None) {
+                    _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
                 }
             }
         },
