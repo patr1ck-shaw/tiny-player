@@ -692,3 +692,4 @@ mod tests {
         assert!(placed.is_empty(), "stale comment should be culled, len={}", placed.len());
     }
 }
+
