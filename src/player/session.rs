@@ -17,6 +17,7 @@ use super::{
     },
 };
 use crate::{
+    danmaku::PositionAnchor,
     effects::{RequestScope, RequestSlot, RequestToken, WorkspaceIdentity},
     media::PlaybackQueue,
 };
@@ -31,10 +32,34 @@ pub(super) struct PlaybackSessionController {
     source: PlaybackSourceState,
     pub(super) queue: QueueController,
     pub(super) reporting: ReportingController,
+    /// Last reported position and when it landed, so the danmaku overlay can
+    /// advance on every rendered frame instead of stepping at the report rate.
+    pub(super) danmaku_clock: DanmakuClock,
     controls: ControlState,
     // One cancellable paused-cache poll per session; end/failure/release invalidate it.
     poll: RequestSlot,
     poll_scheduled: bool,
+}
+
+/// The most recent backend position reading, stamped with its arrival time.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct DanmakuClock {
+    reading: Option<PositionAnchor>,
+}
+
+impl DanmakuClock {
+    pub(super) fn record(&mut self, position: f64) {
+        self.reading = Some(PositionAnchor::now(position));
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.reading = None;
+    }
+
+    /// The reading itself; the caller decides whether to extrapolate from it.
+    pub(super) fn reading(&self) -> Option<PositionAnchor> {
+        self.reading
+    }
 }
 
 pub(super) struct BackendContext<'a> {
@@ -69,6 +94,15 @@ pub(super) struct BackendTransition {
 impl PlaybackSessionController {
     pub(super) fn timeline(&self) -> &PlaybackTimelineState {
         &self.timeline
+    }
+    /// Drop the danmaku clock anchor, e.g. when a backend is torn down.
+    pub(super) fn clear_danmaku_clock(&mut self) {
+        self.danmaku_clock.clear();
+    }
+
+    /// The last backend position reading with its arrival time.
+    pub(super) fn clock_reading(&self) -> Option<PositionAnchor> {
+        self.danmaku_clock.reading()
     }
     pub(super) fn source_view(&self) -> &PlaybackSourceState {
         &self.source
@@ -188,6 +222,10 @@ impl PlaybackSessionController {
             }
             BackendEventKind::PositionChanged(position) => {
                 self.timeline.apply_position(position);
+                // The event arrives a few times a second; the wall clock lets
+                // the danmaku overlay advance on every rendered frame, and the
+                // next report corrects any drift.
+                self.danmaku_clock.record(position);
                 BackendAction::None
             }
             BackendEventKind::DurationChanged(duration) => {

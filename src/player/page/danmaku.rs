@@ -284,7 +284,7 @@ impl PlaybackPage {
         if !settings.overlay_visible() {
             return self.empty_danmaku_overlay();
         }
-        let Some(position) = self.session.timeline().position else {
+        let Some(position) = self.danmaku_clock() else {
             return self.empty_danmaku_overlay();
         };
         let Some(track) = self.danmaku.track() else {
@@ -304,7 +304,46 @@ impl PlaybackPage {
         let Some(fitted_bounds) = aspect_fit_bounds(video_bounds, source_size) else {
             return self.empty_danmaku_overlay();
         };
-        overlay::render(fitted_bounds, position, &active, &settings)
+        // The previous frame's lane plan is handed back to the layout so a
+        // running episode only places the comments that arrived since instead
+        // of replaying everything it ever showed.
+        let history = self.danmaku.draw_history();
+        let (element, history) =
+            overlay::render(fitted_bounds, position, &active, &settings, history);
+        self.danmaku.set_draw_history(history);
+        element
+    }
+
+    /// The playback position to draw this frame, advanced to the frame time.
+    ///
+    /// The backend reports its position a few times a second, but a comment has
+    /// to move on every frame or the overlay looks like it runs at a fraction of
+    /// the video's frame rate. Extrapolating from the last report with the
+    /// elapsed wall time keeps the movement smooth; the report corrects it a few
+    /// times a second, so the two never drift for long.
+    pub(super) fn danmaku_clock(&self) -> Option<f64> {
+        let timeline = self.session.timeline();
+        let position = timeline.position?;
+        if timeline.paused
+            || timeline.ended
+            || timeline.pending_seek_position.is_some()
+            || timeline.buffering
+        {
+            return Some(position);
+        }
+        let Some(reported) = self.session.clock_reading() else {
+            return Some(position);
+        };
+        let elapsed = reported.reported_at().elapsed().as_secs_f64() * f64::from(timeline.rate);
+        if !elapsed.is_finite() || elapsed <= 0.0 {
+            return Some(position);
+        }
+        let advanced = timeline
+            .duration
+            .map_or(position + elapsed, |duration| {
+                (position + elapsed).min(duration)
+            });
+        Some(advanced)
     }
 
     /// Whether the overlay has anything to animate this frame.
@@ -316,7 +355,7 @@ impl PlaybackPage {
         if !settings.overlay_visible() {
             return false;
         }
-        let Some(position) = self.session.timeline().position else {
+        let Some(position) = self.danmaku_clock() else {
             return false;
         };
         self.danmaku.track().is_some_and(|track| {

@@ -102,8 +102,11 @@ impl DanmakuTrack {
 
     /// Comments that should be on screen for the given playback position.
     ///
-    /// `travel_seconds` is how long one comment stays visible, so the window
-    /// starts that much earlier than the playback position.
+    /// `travel_seconds` is how long one scrolling comment stays visible, so the
+    /// window starts that much earlier than the playback position. Only the
+    /// longer of the two lifetimes is scanned: the fixed band has its own,
+    /// shorter one, and scanning the scroll window for it pulled a minute worth
+    /// of fixed comments into every frame's lane assignment.
     pub(crate) fn active(
         &self,
         position_seconds: f64,

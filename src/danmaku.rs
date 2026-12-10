@@ -17,6 +17,10 @@ pub(crate) use settings::{
 
 use gpui::{App, Global};
 
+use std::time::Instant;
+
+use overlay::DrawHistory;
+
 impl Global for DanmakuSettings {}
 
 impl DanmakuSettings {
@@ -51,6 +55,36 @@ pub(crate) struct DanmakuState {
     matches: Vec<DanmakuMatch>,
     /// Episode currently on screen, if any.
     selected: Option<i64>,
+    /// Lane plan of the last painted frame, so a running episode only has to
+    /// place the comments that arrived since.
+    history: Option<DrawHistory>,
+    /// The last position the backend reported, with the wall time it landed:
+    /// the overlay advances from this instead of from a 4 Hz position feed.
+    anchor: Option<PositionAnchor>,
+}
+
+/// A backend position reading and the instant it arrived.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PositionAnchor {
+    position: f64,
+    reported_at: Instant,
+}
+
+impl PositionAnchor {
+    pub(crate) fn now(position: f64) -> Self {
+        Self {
+            position,
+            reported_at: Instant::now(),
+        }
+    }
+
+    pub(crate) fn position(&self) -> f64 {
+        self.position
+    }
+
+    pub(crate) fn reported_at(&self) -> Instant {
+        self.reported_at
+    }
 }
 
 impl DanmakuState {
@@ -80,6 +114,8 @@ impl DanmakuState {
         self.loading = false;
         self.matches.clear();
         self.selected = None;
+        self.history = None;
+        self.anchor = None;
     }
 
     pub(crate) fn begin_loading(&mut self) {
@@ -88,6 +124,8 @@ impl DanmakuState {
         self.loading = true;
         self.matches.clear();
         self.selected = None;
+        self.history = None;
+        self.anchor = None;
     }
 
     /// Put the candidate list back after a transition that cleared it, so a
@@ -143,6 +181,33 @@ impl DanmakuState {
         self.track = None;
         self.error = Some(error);
         self.loading = false;
+        self.history = None;
+        self.anchor = None;
+    }
+
+    /// The lane plan of the previously painted frame, handed back to the
+    /// layout so a continuous playback does not replay the whole window.
+    pub(crate) fn draw_history(&self) -> Option<DrawHistory> {
+        self.history
+    }
+
+    pub(crate) fn set_draw_history(&mut self, history: Option<DrawHistory>) {
+        self.history = history;
+    }
+
+    /// The last position the backend reported, for smooth sub-tick playback.
+    pub(crate) fn anchor(&self) -> Option<PositionAnchor> {
+        self.anchor
+    }
+
+    /// Record a backend position reading (and forget the lane plan, because a
+    /// discontinuity makes the previous plan meaningless).
+    pub(crate) fn record_position(&mut self, position: f64) {
+        self.history = None;
+        self.anchor = Some(PositionAnchor {
+            position,
+            reported_at: Instant::now(),
+        });
     }
 }
 
