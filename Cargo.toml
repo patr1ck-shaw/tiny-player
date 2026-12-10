@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "tiny-player"
 version = "0.1.23"
 edition = "2024"
