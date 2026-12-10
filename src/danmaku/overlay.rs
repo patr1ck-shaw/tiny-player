@@ -21,8 +21,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Bounds, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
-    Styled, TextAlign, canvas, div, point, px, relative, rgba,
+    AnyElement, Bounds, Hsla, IntoElement, Pixels, SharedString, Styled, TextAlign, canvas, div,
+    point, px, relative, rgba,
 };
 
 use super::model::{DanmakuComment, DanmakuMode, FIXED_VISIBLE_SECONDS};
@@ -385,32 +385,30 @@ pub(crate) fn render(
             move |_, _, _| placed
         },
         move |bounds, prepared, window, cx| {
-            let text_system = cx.text_system().clone();
             let line_height = px(font_size);
             let mut style = window.text_style();
             style.font_size = px(font_size).into();
             style.line_height = relative(1.0);
             let mut ring = style.clone();
-            ring.color = rgba(u32::from(alpha) << 24);
+            ring.color = Hsla::from(rgba(u32::from(alpha) << 24));
             for item in prepared.iter() {
                 let origin = bounds.origin + point(px(item.left), px(item.top));
                 let text: SharedString = SharedString::from(item.text.to_string());
                 let mut run = style.to_run(text.len());
-                run.color = rgba(((item.color & 0xffffff) << 8) | u32::from(alpha));
+                let anchored = ((item.color & 0xffffff) << 8) | u32::from(alpha);
+                run.color = Hsla::from(rgba(anchored));
                 let runs = [run];
                 let ring_runs = [ring.to_run(text.len())];
                 // The dark ring is a second, offset copy of the same text under
                 // the coloured one: two passes per comment, no outline support
                 // needed from the text system.
                 let ring_at = origin + point(px(outline), px(outline));
-                if let Ok(line) =
-                    text_system.shape_line(text.clone(), px(font_size), &ring_runs, None)
-                {
-                    _ = line.paint(ring_at, line_height, TextAlign::Left, None, window, cx);
-                }
-                if let Ok(line) = text_system.shape_line(text, px(font_size), &runs, None) {
-                    _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
-                }
+                let ring_line =
+                    cx.text_system()
+                        .shape_line(text.clone(), px(font_size), &ring_runs, None);
+                _ = ring_line.paint(ring_at, line_height, TextAlign::Left, None, window, cx);
+                let line = cx.text_system().shape_line(text, px(font_size), &runs, None);
+                _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
             }
         },
     )
