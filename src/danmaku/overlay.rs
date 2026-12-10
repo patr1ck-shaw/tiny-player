@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Bounds, InteractiveElement, IntoElement, ParentElement, Pixels, Styled, TextShadow,
-    div, point, px, relative, rgba,
+    AnyElement, Bounds, InteractiveElement, IntoElement, ParentElement, Pixels, Styled, div, px,
+    relative, rgba,
 };
 
 use super::model::{DanmakuComment, DanmakuMode, FIXED_VISIBLE_SECONDS};
@@ -268,10 +268,10 @@ pub(crate) fn render(
     // would make GPUI keep a stateful div per comment and text run. Plain divs
     // keep a dense frame cheap enough to stay smooth.
     //
-    // A single text run per comment: the dark ring is a shadow on that same run
-    // instead of a second, offset text layer, so a busy frame shapes and lays
-    // out half as much text as before. `children` also appends the rows in place
-    // rather than reallocating the container once per comment.
+    // A single text run per comment: the dark ring is a second, offset copy of
+    // the same text underneath the coloured one, so the frame costs two runs
+    // per comment no matter how long the comment is. `children` appends the rows
+    // in place rather than reallocating the container once per comment.
     overlay = overlay.children(placed.iter().map(|item| {
         let color = item.color & 0xffffff;
         let text_color = rgba((color << 8) | u32::from(alpha));
@@ -281,16 +281,15 @@ pub(crate) fn render(
             .top(px(item.top))
             .text_size(px(font_size))
             .line_height(relative(1.0))
-            // One text run per comment: the dark ring is faked by a cheap
-            // shadow on the same run instead of a second, offset text run, so a
-            // busy frame lays out and shapes half as much text.
-            .text_shadow(TextShadow {
-                offset: point(px(outline), px(outline)),
-                blur_radius: px(0.0),
-                color: rgba(u32::from(alpha) << 24),
-            })
-            .text_color(text_color)
-            .child(item.text.to_string())
+            .child(
+                div()
+                    .absolute()
+                    .left(px(outline))
+                    .top(px(outline))
+                    .text_color(rgba(u32::from(alpha) << 24))
+                    .child(item.text.to_string()),
+            )
+            .child(div().text_color(text_color).child(item.text.to_string()))
     }));
     overlay.into_any_element()
 }
