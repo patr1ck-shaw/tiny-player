@@ -112,17 +112,28 @@ impl DanmakuTrack {
         if !position_seconds.is_finite() || position_seconds < 0.0 {
             return Vec::new();
         }
-        let start = position_seconds - travel_seconds;
+        let start = position_seconds - travel_seconds.max(FIXED_VISIBLE_SECONDS);
         let first = self
             .comments
             .partition_point(|comment| comment.time_seconds < start);
         self.comments[first..]
             .iter()
             .take_while(|comment| comment.time_seconds <= position_seconds)
-            .filter(|comment| comment.is_active(position_seconds, travel_seconds))
+            // A fixed comment (top/bottom) is anchored at its moment, so it is
+            // visible around that moment only; the travel window below is the
+            // scrolling one, which is what made fixed comments linger.
+            .filter(|comment| match comment.mode {
+                DanmakuMode::Scroll => comment.is_active(position_seconds, travel_seconds),
+                DanmakuMode::Top | DanmakuMode::Bottom => {
+                    comment.is_active(position_seconds, FIXED_VISIBLE_SECONDS)
+                }
+            })
             .collect()
     }
 }
+
+/// How long a fixed (top/bottom) comment stays on screen.
+pub(crate) const FIXED_VISIBLE_SECONDS: f64 = 4.0;
 
 #[cfg(test)]
 mod tests {
