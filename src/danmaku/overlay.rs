@@ -407,7 +407,9 @@ pub(crate) fn render(
                     cx.text_system()
                         .shape_line(text.clone(), px(font_size), &ring_runs, None);
                 _ = ring_line.paint(ring_at, line_height, TextAlign::Left, None, window, cx);
-                let line = cx.text_system().shape_line(text, px(font_size), &runs, None);
+                let line = cx
+                    .text_system()
+                    .shape_line(text, px(font_size), &runs, None);
                 _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
             }
         },
