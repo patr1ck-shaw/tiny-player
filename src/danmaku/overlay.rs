@@ -30,15 +30,18 @@ use gpui::{
     TextAlign, canvas, div, point, px, relative, rgba,
 };
 
-use super::model::{DanmakuMode, DanmakuTrack, FIXED_VISIBLE_SECONDS};
+use super::model::{
+    DanmakuComment, DanmakuMode, DanmakuTrack, FIXED_VISIBLE_SECONDS,
+};
 use super::settings::{DEFAULT_FONT_SIZE_PX, DanmakuSettings};
 
 /// Video frames per second the overlay grid is built on.
 const VIDEO_FPS: f64 = 60.0;
 /// Sub-frame positions inside one video frame.
 ///
-/// Two would already look continuous; four leaves room for a display that
-/// repaints faster than the video without ever drawing the same position twice.
+/// A comment moves by `(video + width) / travel` pixels per second, so the
+/// sub-frame grid is a metric for how far a comment can visibly slip between
+/// two frames; it bounds `TICK_SECONDS`, which tests use as "one visible step".
 const FRAME_SUB_STEPS: f64 = 4.0;
 /// One sub-frame position, in seconds.
 const TICK_SECONDS: f64 = 1.0 / (VIDEO_FPS * FRAME_SUB_STEPS);
@@ -364,6 +367,16 @@ fn visible_indices(track: &DanmakuTrack, position_seconds: f64, travel: f64) -> 
     indices
 }
 
+/// Whether a fixed (top/bottom) comment is on screen at `position_seconds`.
+///
+/// Unlike [`DanmakuComment::is_active`] this also counts the second before the
+/// comment's moment, so a pinned comment never pops into existence half drawn:
+/// it is on screen exactly while it is drawn.
+pub(crate) fn is_fixed_on_screen(comment: &DanmakuComment, position_seconds: f64) -> bool {
+    let elapsed = position_seconds - comment.time_seconds;
+    (0.0..FIXED_VISIBLE_SECONDS).contains(&elapsed)
+}
+
 /// Horizontal offset at which a comment of `width` pixels sits `elapsed`
 /// seconds after it entered the frame.
 fn travel_position(video_width: f32, width: f32, elapsed: f64, travel: f64) -> f64 {
@@ -408,7 +421,7 @@ pub(crate) fn layout(
     let has_fixed_top = fixed_band > 0.0
         && track.comments().iter().any(|comment| {
             comment.mode == DanmakuMode::Top
-                && comment.is_active(position_seconds, FIXED_VISIBLE_SECONDS)
+                && is_fixed_on_screen(comment, position_seconds)
         });
     let band_top = top_margin + if has_fixed_top { fixed_band } else { 0.0 };
     let lanes = lane_count_within(video_height, font_size, band_top, bottom_margin)
@@ -436,8 +449,8 @@ pub(crate) fn layout(
             continue;
         }
         let width = estimated_text_width(&comment.text, font_size);
-        // The wait for a busy lane is bounded by the planner, so a comment that
-        // reached this point starts within `MAX_DEFER_SECONDS` of its moment.
+        // The wait for a busy lane is bounded by the planner; negative means the
+        // comment is still queued and must not be drawn yet.
         let elapsed = position_seconds - assigned.start;
         if elapsed < -MAX_DEFER_SECONDS {
             continue;
@@ -451,6 +464,12 @@ pub(crate) fn layout(
                 if left + f64::from(width) <= 0.0 || elapsed > travel {
                     continue;
                 }
+                // A comment that waited for a lane may still be inside its wait
+                // when the picture reaches its window; it stays invisible until
+                // the lane it was assigned frees up, never before.
+                if elapsed < 0.0 {
+                    continue;
+                }
                 let lane = assigned.lane.min(lanes.saturating_sub(1));
                 placed.push(PlacedDanmaku {
                     text: Arc::clone(&comment.text),
@@ -462,7 +481,7 @@ pub(crate) fn layout(
                 });
             }
             DanmakuMode::Top if fixed_band > 0.0 => {
-                if elapsed >= FIXED_VISIBLE_SECONDS {
+                if !is_fixed_on_screen(comment, position_seconds) {
                     continue;
                 }
                 let row = fixed_top.min(fixed_lanes.saturating_sub(1));
@@ -477,7 +496,7 @@ pub(crate) fn layout(
                 });
             }
             DanmakuMode::Bottom if fixed_band > 0.0 => {
-                if elapsed >= FIXED_VISIBLE_SECONDS {
+                if !is_fixed_on_screen(comment, position_seconds) {
                     continue;
                 }
                 let row = fixed_bottom.min(lanes.saturating_sub(1));
@@ -526,7 +545,10 @@ impl DanmakuOverlay {
             target: 0.0,
             shown: 0.0,
             polled_at: None,
-            stopped: true,
+            // A freshly opened playback is running until a poll says otherwise;
+            // starting stopped meant the first poll after a seek was read as a
+            // stall and the overlay froze for as long as the last pause lasted.
+            stopped: false,
         }
     }
 
@@ -542,19 +564,33 @@ impl DanmakuOverlay {
             // A seek, a stall or the first poll: restart from here in both
             // directions so the overlay never trails the picture.
             self.shown = position;
+            self.target = position;
+        } else if self.stopped || paused {
+            // A pause that ends long after the poll it followed was read as a
+            // stall: keep what is drawn, never move backwards.
+            self.target = self.target.max(position);
         } else {
             // A steady stream: never move backwards, and never run ahead of the
-            // position the picture is actually at.
-            self.shown = predicted.max(self.shown).min(position.max(self.shown));
+            // position the picture is actually at. When the last poll is late
+            // the prediction ran past the video, so the shifted draw position
+            // has to step back by the same amount; otherwise the overlay would
+            // sit forever ahead of the picture.
+            self.shown = predicted.min(position);
+            self.target = position;
         }
-        self.target = position;
         self.polled_at = Some(now);
         self.stopped = paused;
     }
 
-    /// The draw position at `now`, snapped to the sub-frame grid.
+    /// The draw position at `now`.
+    ///
+    /// A frame drawn at `now` shows the picture at `now`, so the position is
+    /// not snapped to the overlay's own grid: at 60 fps the grid is the frame
+    /// time, and rounding a frame that arrives a hair early onto the previous
+    /// grid step would repeat the last frame. Distinct frames are the video's
+    /// job; the overlay only ever has to keep up with them.
     pub(crate) fn advance(&self, now: Instant) -> f64 {
-        floor_to_tick(self.predicted(now).max(self.shown))
+        self.predicted(now).max(self.shown)
     }
 
     /// Whether the next repaint can still differ from this one.
@@ -562,7 +598,7 @@ impl DanmakuOverlay {
         if self.stopped || self.polled_at.is_none() {
             return false;
         }
-        self.advance(now) > floor_to_tick(self.shown)
+        self.advance(now) > self.shown
     }
 
     /// Whether this repaint found the picture **paused**.
@@ -571,6 +607,7 @@ impl DanmakuOverlay {
     /// animating; when the picture paused, that last request has to happen
     /// without syncing the clock again, otherwise a paused overlay would keep
     /// re-arming itself.
+    #[cfg(test)]
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped
     }
@@ -585,14 +622,6 @@ impl DanmakuOverlay {
         let since = now.saturating_duration_since(polled_at).as_secs_f64();
         self.target + since.min(MAX_EXTRAPOLATION_SECONDS)
     }
-}
-
-/// Snap a position down to the overlay's sub-frame grid.
-fn floor_to_tick(seconds: f64) -> f64 {
-    if !seconds.is_finite() {
-        return 0.0;
-    }
-    (seconds / TICK_SECONDS).floor() * TICK_SECONDS
 }
 
 /// Build one repaint from the polled position.
@@ -612,8 +641,16 @@ pub(crate) fn frame(
 ) -> DanmakuFrame {
     overlay.sync(position_seconds, paused, now);
     let draw_at = overlay.advance(now);
+    // The picture is paused, so nothing is moving: an empty frame is the same
+    // picture at no cost. Keeping the paused layout every repaint meant shaping
+    // every visible comment forever while the video sat still.
+    let placed = if paused {
+        Vec::new()
+    } else {
+        layout(track, plan, draw_at, settings, video_width, video_height)
+    };
     DanmakuFrame {
-        placed: layout(track, plan, draw_at, settings, video_width, video_height),
+        placed,
         bounds: None,
         animating: overlay.is_animating(now),
     }
@@ -690,7 +727,6 @@ pub(crate) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::danmaku::model::DanmakuComment;
 
     fn comment(time: f64, text: &str, mode: DanmakuMode) -> DanmakuComment {
         DanmakuComment {
@@ -1108,6 +1144,23 @@ mod tests {
         let later = overlay.advance(now + std::time::Duration::from_millis(8));
         assert!(later > first, "{later} should be past {first}");
         assert!((first - 10.0).abs() < TICK_SECONDS);
+        // Far past the extrapolation allowance the clock settles on the poll.
+        let settled = overlay.advance(now + std::time::Duration::from_secs(1));
+        assert!((settled - (10.0 + MAX_EXTRAPOLATION_SECONDS)).abs() < 1e-9);
+    }
+
+    /// A frame that arrives a hair before the video's next frame time is drawn
+    /// at the position it interpolated, not rounded back onto a grid: rounding
+    /// is what made every repaint repeat the previous one.
+    #[test]
+    fn frames_are_not_rounded_back_onto_a_grid() {
+        let now = Instant::now();
+        let mut overlay = DanmakuOverlay::new();
+        overlay.sync(10.0, false, now);
+        let first = overlay.advance(now + std::time::Duration::from_millis(8));
+        let second = overlay.advance(now + std::time::Duration::from_millis(16));
+        assert!(second > first, "{second} should be past {first}");
+        assert!((second - first - 0.008).abs() < 1e-9);
     }
 
     #[test]
@@ -1119,6 +1172,7 @@ mod tests {
         overlay.sync(10.02, false, now + std::time::Duration::from_millis(50));
         let after = overlay.advance(now + std::time::Duration::from_millis(50));
         assert!(after >= ahead, "{after} went behind {ahead}");
+        assert!((after - 10.02).abs() < 1e-9, "{after} should sit on the poll");
     }
 
     #[test]
@@ -1145,9 +1199,29 @@ mod tests {
         let now = Instant::now();
         let mut overlay = DanmakuOverlay::new();
         overlay.sync(10.0, false, now);
-        assert!(overlay.is_animating(now));
+        // Eight milliseconds later there is a new position, so the view keeps
+        // asking for frames; the extrapolation is small gaps only.
+        assert!(overlay.is_animating(now + std::time::Duration::from_millis(8)));
         // Far past the extrapolation allowance the clock stops moving, so the
         // view stops asking for frames until the next poll arrives.
         assert!(!overlay.is_animating(now + std::time::Duration::from_secs(1)));
+    }
+
+    /// A pause leaves the clock stopped; the first poll after playback resumes
+    /// must start it again, otherwise one pause froze the overlay for good.
+    #[test]
+    fn playback_resuming_restarts_the_clock() {
+        let now = Instant::now();
+        let mut overlay = DanmakuOverlay::new();
+        overlay.sync(10.0, false, now);
+        overlay.sync(10.0, true, now + std::time::Duration::from_millis(16));
+        let held = overlay.advance(now + std::time::Duration::from_secs(30));
+        assert_eq!(held, 10.0);
+        assert!(!overlay.is_animating(now + std::time::Duration::from_secs(30)));
+
+        let resumed_at = now + std::time::Duration::from_secs(30);
+        overlay.sync(10.1, false, resumed_at);
+        assert!(overlay.is_animating(resumed_at + std::time::Duration::from_millis(8)));
+        assert!(overlay.advance(resumed_at + std::time::Duration::from_millis(8)) > 10.0);
     }
 }

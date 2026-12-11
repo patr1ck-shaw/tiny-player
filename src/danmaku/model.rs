@@ -110,6 +110,7 @@ impl DanmakuTrack {
     ///
     /// `travel_seconds` is how long one comment stays visible, so the window
     /// starts that much earlier than the playback position.
+    #[cfg(test)]
     pub(crate) fn active(
         &self,
         position_seconds: f64,

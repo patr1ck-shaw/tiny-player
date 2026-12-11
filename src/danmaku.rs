@@ -56,9 +56,6 @@ pub(crate) struct DanmakuState {
     /// stutter. A repaint only borrows the page immutably, so the plan is filled
     /// through a cell.
     plan: std::cell::RefCell<overlay::DanmakuPlan>,
-    /// The overlay's draw clock, which smooths the polled position out to the
-    /// display refresh rate.
-    clock: overlay::DanmakuOverlay,
 }
 
 impl DanmakuState {
@@ -82,12 +79,6 @@ impl DanmakuState {
             *plan = overlay::plan(track, settings, video_width);
         }
         Some(draw(track, &plan))
-    }
-
-    /// The overlay's clock, so the page can hand it to [`overlay::frame`] once
-    /// per repaint.
-    pub(crate) fn clock_mut(&mut self) -> &mut overlay::DanmakuOverlay {
-        &mut self.clock
     }
 
     pub(crate) fn track(&self) -> Option<&DanmakuTrack> {

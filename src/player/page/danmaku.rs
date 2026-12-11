@@ -348,6 +348,7 @@ impl PlaybackPage {
     }
 
     /// Whether the overlay has anything left to animate this frame.
+    #[allow(dead_code)]
     pub(super) fn danmaku_animating(&self, cx: &gpui::App) -> bool {
         let timeline = self.session.timeline();
         if timeline.position.is_none()
@@ -358,7 +359,7 @@ impl PlaybackPage {
             return false;
         }
         let clock = self.danmaku_clock.borrow();
-        !clock.is_stopped() && clock.is_animating(Instant::now())
+        clock.is_animating(Instant::now())
     }
 
     fn empty_danmaku_overlay(&self) -> AnyElement {
