@@ -144,6 +144,9 @@ pub struct PlaybackPage {
     queue_effects: queue::QueueEffects,
     gamepad: gamepad::PlaybackGamepad,
     danmaku: crate::danmaku::DanmakuState,
+    /// The overlay's draw clock. Repaint only borrows the page immutably, so the
+    /// clock is advanced through a cell instead of `&mut self`.
+    danmaku_clock: std::cell::RefCell<crate::danmaku::overlay::DanmakuOverlay>,
     danmaku_request: crate::effects::RequestSlot,
     danmaku_effects: crate::effects::EffectHandle<gpui::Task<()>>,
     /// Title the user typed into the in-player danmaku search box.

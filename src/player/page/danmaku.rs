@@ -9,6 +9,7 @@ use super::*;
 use crate::danmaku::{DanmakuMatch, DanmakuSettings, client::DanmakuClient, overlay};
 use crate::effects::RequestToken;
 use gpui::AnyElement;
+use std::time::Instant;
 
 impl PlaybackPage {
     /// Start (or restart) the danmaku fetch for the current title.
@@ -280,50 +281,80 @@ impl PlaybackPage {
     }
 
     pub(super) fn render_danmaku_overlay(&self, cx: &gpui::App) -> AnyElement {
-        let settings = DanmakuSettings::get(cx);
-        if !settings.overlay_visible() {
-            return self.empty_danmaku_overlay();
-        }
-        let Some(position) = self.session.timeline().position else {
-            return self.empty_danmaku_overlay();
+        let frame = match self.danmaku_frame(cx) {
+            Some(frame) => frame,
+            None => return self.empty_danmaku_overlay(),
         };
-        let Some(track) = self.danmaku.track() else {
-            return self.empty_danmaku_overlay();
-        };
-        let active = track.active(position, f64::from(settings.travel_seconds().max(1.0)));
-        if active.is_empty() {
-            return self.empty_danmaku_overlay();
-        }
-        let Some(observed_video_bounds) = self.presentation.frame.viewport_bounds else {
-            return self.empty_danmaku_overlay();
-        };
-        let video_bounds = local_video_viewport_bounds(observed_video_bounds);
-        let Some(source_size) = self.presentation.frame.source_size else {
-            return self.empty_danmaku_overlay();
-        };
-        let Some(fitted_bounds) = aspect_fit_bounds(video_bounds, source_size) else {
-            return self.empty_danmaku_overlay();
-        };
-        overlay::render(fitted_bounds, position, &active, &settings)
+        self.render_danmaku_frame(&frame, cx)
     }
 
-    /// Whether the overlay has anything to animate this frame.
-    pub(super) fn danmaku_animating(&self, cx: &gpui::App) -> bool {
-        if self.session.timeline().paused || self.session.timeline().ended {
-            return false;
+    /// Paint a frame that `Render` already built, so one repaint advances the
+    /// clock once instead of twice.
+    pub(super) fn render_danmaku_frame(&self, frame: &overlay::DanmakuFrame, cx: &gpui::App) -> AnyElement {
+        let settings = DanmakuSettings::get(cx);
+        match frame.bounds() {
+            Some(bounds) => overlay::render(bounds, &frame.placed, &settings),
+            None => self.empty_danmaku_overlay(),
         }
+    }
+
+    /// What the overlay draws this repaint, plus the rectangle it draws into.
+    ///
+    /// The lane plan is only rebuilt when the track, the speed or the video
+    /// width changed; every other repaint just advances the overlay clock and
+    /// looks the rows up, which is what keeps a dense stretch at display rate.
+    pub(super) fn danmaku_frame(&self, cx: &gpui::App) -> Option<overlay::DanmakuFrame> {
         let settings = DanmakuSettings::get(cx);
         if !settings.overlay_visible() {
+            return None;
+        }
+        let timeline = self.session.timeline();
+        let position = timeline.position?;
+        let observed_video_bounds = self.presentation.frame.viewport_bounds;
+        let source_size = self.presentation.frame.source_size;
+        let bounds = observed_video_bounds
+            .zip(source_size)
+            .and_then(|(observed, source)| {
+                aspect_fit_bounds(local_video_viewport_bounds(observed), source)
+            });
+        let Some((width, height)) = bounds
+            .map(|bounds| (f32::from(bounds.size.width), f32::from(bounds.size.height)))
+        else {
+            return None;
+        };
+        let track = self.danmaku.track()?;
+        let plan = self.danmaku.plan_for(width, &settings)?;
+
+        // The clock lives in the page so every repaint advances the same one;
+        // `RefCell` because a repaint only borrows the page immutably.
+        let mut clock = self.danmaku_clock.borrow_mut();
+        let frame = overlay::frame(
+            track,
+            plan,
+            &mut clock,
+            position,
+            timeline.paused,
+            &settings,
+            width,
+            height,
+            Instant::now(),
+        );
+        drop(clock);
+        Some(frame.with_bounds(bounds))
+    }
+
+    /// Whether the overlay has anything left to animate this frame.
+    pub(super) fn danmaku_animating(&self, cx: &gpui::App) -> bool {
+        let timeline = self.session.timeline();
+        if timeline.position.is_none()
+            || timeline.paused
+            || timeline.ended
+            || !DanmakuSettings::get(cx).overlay_visible()
+        {
             return false;
         }
-        let Some(position) = self.session.timeline().position else {
-            return false;
-        };
-        self.danmaku.track().is_some_and(|track| {
-            !track
-                .active(position, f64::from(settings.travel_seconds().max(1.0)))
-                .is_empty()
-        })
+        let clock = self.danmaku_clock.borrow();
+        !clock.is_stopped() && clock.is_animating(Instant::now())
     }
 
     fn empty_danmaku_overlay(&self) -> AnyElement {

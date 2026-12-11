@@ -51,9 +51,37 @@ pub(crate) struct DanmakuState {
     matches: Vec<DanmakuMatch>,
     /// Episode currently on screen, if any.
     selected: Option<i64>,
+    /// Lane plan for [`track`], reused across repaints: planning walks the whole
+    /// track, so doing it per frame is what made a dense stretch stutter.
+    plan: overlay::DanmakuPlan,
+    /// The overlay's draw clock, which smooths the polled position out to the
+    /// display refresh rate.
+    clock: overlay::DanmakuOverlay,
 }
 
 impl DanmakuState {
+    /// Lane plan for `track` at this width, speed and lane cap, computing it
+    /// only when the inputs changed.
+    pub(crate) fn plan_for(
+        &mut self,
+        video_width: f32,
+        settings: &DanmakuSettings,
+    ) -> Option<&overlay::DanmakuPlan> {
+        let track = self.track.as_ref()?;
+        let travel = f64::from(settings.travel_seconds().max(1.0));
+        let lanes = settings.lane_limit().max(1);
+        if !self.plan.covers(track, video_width, travel, lanes) {
+            self.plan = overlay::plan(track, settings, video_width);
+        }
+        Some(&self.plan)
+    }
+
+    /// The overlay's clock, so the page can hand it to [`overlay::frame`] once
+    /// per repaint.
+    pub(crate) fn clock_mut(&mut self) -> &mut overlay::DanmakuOverlay {
+        &mut self.clock
+    }
+
     pub(crate) fn track(&self) -> Option<&DanmakuTrack> {
         self.track.as_ref()
     }
@@ -76,6 +104,8 @@ impl DanmakuState {
 
     pub(crate) fn clear(&mut self) {
         self.track = None;
+        // The plan describes the comments that were just swapped out.
+        self.plan = Default::default();
         self.error = None;
         self.loading = false;
         self.matches.clear();
@@ -84,6 +114,8 @@ impl DanmakuState {
 
     pub(crate) fn begin_loading(&mut self) {
         self.track = None;
+        // The plan describes the comments that were just swapped out.
+        self.plan = Default::default();
         self.error = None;
         self.loading = true;
         self.matches.clear();
@@ -107,6 +139,8 @@ impl DanmakuState {
 
     pub(crate) fn loaded(&mut self, track: DanmakuTrack) {
         self.track = Some(track);
+        // The plan describes the comments that were just swapped out.
+        self.plan = Default::default();
         self.error = None;
         self.loading = false;
     }
@@ -119,6 +153,8 @@ impl DanmakuState {
         track: DanmakuTrack,
     ) {
         self.track = Some(track);
+        // The plan describes the comments that were just swapped out.
+        self.plan = Default::default();
         self.error = None;
         self.loading = false;
         self.matches = matches;
@@ -132,6 +168,8 @@ impl DanmakuState {
 
     pub(crate) fn failed(&mut self, error: String) {
         self.track = None;
+        // The plan describes the comments that were just swapped out.
+        self.plan = Default::default();
         self.error = Some(error);
         self.loading = false;
         self.matches.clear();
@@ -141,6 +179,8 @@ impl DanmakuState {
     /// Failure that keeps the candidate list usable for a retry.
     pub(crate) fn set_error(&mut self, error: String) {
         self.track = None;
+        // The plan describes the comments that were just swapped out.
+        self.plan = Default::default();
         self.error = Some(error);
         self.loading = false;
     }

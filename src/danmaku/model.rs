@@ -90,6 +90,12 @@ impl DanmakuTrack {
         self.source_title.as_deref()
     }
 
+    /// Every comment in track order, so the overlay can plan lanes once and
+    /// then look them up by index on each repaint.
+    pub(crate) fn comments(&self) -> &[DanmakuComment] {
+        &self.comments
+    }
+
     /// Record which episode this track came from.
     pub(crate) fn with_episode_id(mut self, episode_id: Option<i64>) -> Self {
         self.episode_id = episode_id;

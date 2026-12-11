@@ -112,6 +112,7 @@ impl PlaybackPage {
             emby,
             gamepad: gamepad::PlaybackGamepad::disabled(),
             danmaku: Default::default(),
+            danmaku_clock: Default::default(),
             danmaku_request: crate::effects::RequestSlot::new(
                 crate::effects::RequestScope::PlaybackDanmaku,
                 workspace_identity,

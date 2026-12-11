@@ -78,9 +78,12 @@ impl Render for PlaybackPage {
         }) {
             window.request_animation_frame();
         }
-        // Danmaku advance with the playback clock, so they need their own frame
-        // requests whenever the backend presenter is not already animating.
-        if self.danmaku_animating(cx) {
+        // Danmaku advance on their own clock, not on the video presenter's: they
+        // need a frame whenever the overlay can still move, even while the
+        // backend presenter is idle.
+        let danmaku_frame = self.danmaku_frame(cx);
+        let danmaku_animating = danmaku_frame.as_ref().is_some_and(|frame| frame.animating);
+        if danmaku_animating {
             window.request_animation_frame();
         }
 
@@ -108,7 +111,12 @@ impl Render for PlaybackPage {
                     .when_some(current_video_frame, |this, frame| this.child(frame))
                     .child(viewport_observer)
                     .child(self.render_subtitle_overlay(cx))
-                    .child(self.render_danmaku_overlay(cx)),
+                    .child(match danmaku_frame.as_ref() {
+                        // One frame, one clock advance: the frame built above for
+                        // the animation request is the one that gets painted.
+                        Some(frame) => self.render_danmaku_frame(frame, cx),
+                        None => self.render_danmaku_overlay(cx),
+                    }),
             ))
             .when_some(status, |this, status| {
                 this.child(render_playback_status(status, cx))
