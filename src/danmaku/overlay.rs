@@ -1173,7 +1173,9 @@ mod tests {
         // PROBE
         panic!(
             "PROBE due={due} same={} rest={} contrast={} travel={travel}",
-            second.start, second.start - due, contrast_second.start
+            second.start,
+            second.start - due,
+            contrast_second.start
         );
     }
 
