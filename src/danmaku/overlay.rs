@@ -741,10 +741,6 @@ impl DanmakuOverlay {
             // pause is still picked up.
             self.target = self.target.max(position);
         } else {
-            // A pause that ends long after the poll it followed was read as a
-            // stall: keep what is drawn, never move backwards.
-            self.target = self.target.max(position);
-        } else {
             // A steady stream: never move backwards, and never run ahead of the
             // position the picture is actually at. When the last poll is late
             // the prediction ran past the video, so the shifted draw position
