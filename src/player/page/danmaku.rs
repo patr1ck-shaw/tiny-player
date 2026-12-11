@@ -6,7 +6,7 @@
 
 use super::subtitles::local_video_viewport_bounds;
 use super::*;
-use crate::danmaku::{DanmakuMatch, DanmakuSettings, client::DanmakuClient, overlay};
+use crate::danmaku::{DanmakuMatch, DanmakuSettings, client::DanmakuRequest, overlay};
 use crate::effects::RequestToken;
 use gpui::AnyElement;
 use std::time::Instant;
@@ -40,16 +40,12 @@ impl PlaybackPage {
         // A reload keeps the candidates on screen while the request runs.
         self.danmaku.restore_matches(candidates, selected);
         let token = self.danmaku_request.issue();
-        // The client is created inside the blocking job. `reqwest::blocking`
-        // checks at build time whether it sits in a runtime context and creates
-        // one per client, so building it here would make a client that cannot be
-        // dropped by the worker that uses it.
-        let task = cx.background_spawn(async move {
-            match DanmakuClient::built(&api_base, &api_token) {
-                Ok(client) => client.load_with_matches(&title),
-                Err(error) => Err(error),
-            }
-        });
+        // Only plain settings cross into the job: `reqwest::blocking` creates a
+        // runtime per client and refuses to build one inside an async context,
+        // so the client is created by the job that is going to use it.
+        let request = DanmakuRequest::from_parts(&api_base, &api_token);
+        let task =
+            cx.background_spawn(async move { request.load_with_matches(&title) });
         self.danmaku_effects
             .replace(cx.spawn(async move |page, cx| {
                 let result = task.await;
@@ -119,12 +115,8 @@ impl PlaybackPage {
         self.danmaku.restore_matches(candidates, None);
         let token = self.danmaku_request.issue();
         // Built in the job, for the same reason as in `begin_danmaku_load`.
-        let task = cx.background_spawn(async move {
-            match DanmakuClient::built(&api_base, &api_token) {
-                Ok(client) => client.search(&query),
-                Err(error) => Err(error),
-            }
-        });
+        let request = DanmakuRequest::from_parts(&api_base, &api_token);
+        let task = cx.background_spawn(async move { request.search(&query) });
         self.danmaku_effects
             .replace(cx.spawn(async move |page, cx| {
                 let result = task.await;
@@ -228,12 +220,8 @@ impl PlaybackPage {
         // The client is created inside the blocking job: `reqwest::blocking`
         // builds a runtime per client, and a client captured from the UI side
         // would drop its runtime on a worker that cannot host one.
-        let task = cx.background_spawn(async move {
-            match DanmakuClient::built(&api_base, &api_token) {
-                Ok(client) => client.comments_for(matched.clone()),
-                Err(error) => Err(error),
-            }
-        });
+        let request = DanmakuRequest::from_parts(&api_base, &api_token);
+        let task = cx.background_spawn(async move { request.comments_for(matched) });
         self.danmaku_effects
             .replace(cx.spawn(async move |page, cx| {
                 let result = task.await;

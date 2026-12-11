@@ -10,25 +10,43 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 // Blocking on purpose: the service is called from a background job, and the
-// desktop UI must never wait on it. The client is only ever built and dropped
-// inside that job, because `reqwest::blocking` creates its own runtime.
+// desktop UI must never wait on it. `reqwest::blocking` creates a runtime per
+// client and panics if that happens on a thread that already drives one, so a
+// client is only ever built and dropped inside `DanmakuRequest::run`, which the
+// job calls on its own thread.
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 
 use super::model::{DanmakuComment, DanmakuMatch, DanmakuMode, DanmakuTrack};
-use super::settings::DanmakuSettings;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
-pub(crate) struct DanmakuClient {
-    http: Client,
+/// One request, fully described: everything a background job needs is plain
+/// data, so the job never captures a client built on the UI thread.
+pub(crate) struct DanmakuRequest {
     api_base: String,
     api_token: String,
 }
 
-impl DanmakuClient {
-    pub(crate) fn new(settings: &DanmakuSettings) -> Result<Self> {
-        Self::built(&settings.api_base, &settings.api_token)
+impl DanmakuRequest {
+    pub(crate) fn from_parts(api_base: &str, api_token: &str) -> Self {
+        Self {
+            api_base: api_base.to_string(),
+            api_token: api_token.to_string(),
+        }
+    }
+
+    /// Build the client on the thread that is about to use it, then run `f`
+    /// with it. `reqwest::blocking` starts its own runtime inside the client,
+    /// and that runtime panics when it is created or dropped from a thread that
+    /// already drives an async executor, so this must never happen on the UI
+    /// thread.
+    fn run<T>(self, f: impl FnOnce(&Client) -> Result<T>) -> Result<T> {
+        let client = Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .context("无法创建弹幕 HTTP 客户端")?;
+        f(&client)
     }
 
     /// `{base}` or `{base}/{token}` depending on whether a token is configured.
@@ -41,12 +59,12 @@ impl DanmakuClient {
     }
 
     /// Ask the service for every candidate of this title, best match first.
-    pub(crate) fn search(&self, title: &str) -> Result<Vec<DanmakuMatch>> {
+    pub(crate) fn search(self, title: &str) -> Result<Vec<DanmakuMatch>> {
         let file_name = title.trim();
         if file_name.is_empty() {
             bail!("播放标题为空，无法匹配弹幕");
         }
-        let (matches, _) = self.match_episodes(file_name)?;
+        let (matches, _) = self.run(|client| self.match_episodes(client, file_name))?;
         if matches.is_empty() {
             bail!("未匹配到弹幕剧集");
         }
@@ -54,65 +72,46 @@ impl DanmakuClient {
     }
 
     /// Pull the comments of one explicit candidate.
-    pub(crate) fn comments_for(mut self, matched: DanmakuMatch) -> Result<DanmakuTrack> {
+    pub(crate) fn comments_for(self, matched: DanmakuMatch) -> Result<DanmakuTrack> {
         let episode_id = matched.episode_id;
-        // The client is not needed past this call, and a client built on one
-        // thread and dropped on another tears down its own runtime there.
-        drop(std::mem::replace(
-            &mut self,
-            Self {
-                http: Client::new(),
-                api_base: String::new(),
-                api_token: String::new(),
-            },
-        ));
-        let comments = self.comments(episode_id)?;
+        let comments = self.run(|client| self.comments(client, episode_id))?;
         Ok(DanmakuTrack::new(comments, Some(matched.title)).with_episode_id(Some(episode_id)))
     }
 
     /// One round trip: match the title, then fetch the best candidate.
     ///
-    /// The comment request runs on its own client, built inside the same
-    /// closure that sends it. `reqwest::blocking` creates a runtime per client
-    /// and refuses to build or drop one on a thread that is already driving
-    /// another; a client captured from this scope would do exactly that here.
+    /// Both calls share one client and one runtime, created and dropped inside
+    /// this function, so the job never touches a client built elsewhere.
     pub(crate) fn load_with_matches(
-        &self,
+        self,
         title: &str,
     ) -> Result<(DanmakuTrack, Vec<DanmakuMatch>)> {
         let file_name = title.trim();
         if file_name.is_empty() {
             bail!("播放标题为空，无法匹配弹幕");
         }
-        let (matches, _) = self.match_episodes(file_name)?;
-        let first = matches
-            .first()
-            .cloned()
-            .ok_or_else(|| anyhow!("弹幕匹配结果为空"))?;
-        let track = DanmakuClient::built(&self.api_base, &self.api_token)?.comments_for(first)?;
-        Ok((track, matches))
-    }
-
-    /// Build a client from plain parts, so a call can make its own inside the
-    /// worker thread that is going to use it.
-    pub(crate) fn built(api_base: &str, api_token: &str) -> Result<Self> {
-        let http = Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .context("无法创建弹幕 HTTP 客户端")?;
-        Ok(Self {
-            http,
-            api_base: api_base.to_string(),
-            api_token: api_token.to_string(),
+        self.run(|client| {
+            let (matches, _) = self.match_episodes(client, file_name)?;
+            let first = matches
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow!("弹幕匹配结果为空"))?;
+            let comments = self.comments(client, first.episode_id)?;
+            let track = DanmakuTrack::new(comments, Some(first.title))
+                .with_episode_id(Some(first.episode_id));
+            Ok((track, matches))
         })
     }
 
-    fn match_episodes(&self, file_name: &str) -> Result<(Vec<DanmakuMatch>, Option<i64>)> {
+    fn match_episodes(
+        &self,
+        client: &Client,
+        file_name: &str,
+    ) -> Result<(Vec<DanmakuMatch>, Option<i64>)> {
         let url = self.endpoint("/api/v2/match");
         let body = json!({ "fileName": file_name, "fileHash": "" });
         tracing::debug!(target: "tiny_player::danmaku", %url, file_name, "matching danmaku");
-        let response = self
-            .http
+        let response = client
             .post(&url)
             .json(&body)
             .send()
@@ -143,13 +142,12 @@ impl DanmakuClient {
         Ok((matches, best))
     }
 
-    fn comments(&self, episode_id: i64) -> Result<Vec<DanmakuComment>> {
+    fn comments(&self, client: &Client, episode_id: i64) -> Result<Vec<DanmakuComment>> {
         let url = self.endpoint(&format!(
             "/api/v2/comment/{episode_id}?format=json&duration=true"
         ));
         tracing::debug!(target: "tiny_player::danmaku", %url, episode_id, "loading danmaku comments");
-        let response = self
-            .http
+        let response = client
             .get(&url)
             .send()
             .with_context(|| format!("请求弹幕内容失败：{url}"))?;
@@ -258,21 +256,13 @@ mod tests {
 
     #[test]
     fn endpoint_includes_token_only_when_present() {
-        let without = DanmakuClient {
-            http: Client::new(),
-            api_base: "http://host:9321".into(),
-            api_token: String::new(),
-        };
+        let without = DanmakuRequest::from_parts("http://host:9321", "");
         assert_eq!(
             without.endpoint("/api/v2/match"),
             "http://host:9321/api/v2/match"
         );
 
-        let with = DanmakuClient {
-            http: Client::new(),
-            api_base: "http://host:9321".into(),
-            api_token: "87654321".into(),
-        };
+        let with = DanmakuRequest::from_parts("http://host:9321", "87654321");
         assert_eq!(
             with.endpoint("/api/v2/match"),
             "http://host:9321/87654321/api/v2/match"
