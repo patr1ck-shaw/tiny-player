@@ -1168,7 +1168,10 @@ mod tests {
         // The poll ran past the video, so the overlay steps back to where the
         // picture actually is: it never stays ahead of the frame being drawn.
         assert!(after <= ahead, "{after} ran past {ahead}");
-        assert!((after - 10.02).abs() < 1e-9, "{after} should sit on the poll");
+        assert!(
+            (after - 10.02).abs() < 1e-9,
+            "{after} should sit on the poll"
+        );
     }
 
     #[test]
