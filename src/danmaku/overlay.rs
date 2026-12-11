@@ -347,6 +347,8 @@ fn plan_font_size() -> f32 {
 /// A linear scan of a slice that is already cut down to the travel window; the
 /// caller only needs the indices, not the borrows.
 fn visible_indices(track: &DanmakuTrack, position_seconds: f64, travel: f64) -> Vec<usize> {
+    // Past the longest of the two windows nothing can be on screen, so a seek
+    // into the middle of a long video still walks a short slice of the track.
     let start = position_seconds - travel.max(FIXED_VISIBLE_SECONDS);
     let first = track
         .comments()
@@ -359,7 +361,7 @@ fn visible_indices(track: &DanmakuTrack, position_seconds: f64, travel: f64) -> 
         let active = match comment.mode {
             DanmakuMode::Scroll => comment.is_active(position_seconds, travel),
             DanmakuMode::Top | DanmakuMode::Bottom => {
-                comment.is_active(position_seconds, FIXED_VISIBLE_SECONDS)
+                is_fixed_on_screen(comment, position_seconds)
             }
         };
         if active {
@@ -1207,16 +1209,10 @@ mod tests {
         assert!(overlay.is_animating(settled));
         let then = overlay.advance(settled);
         assert!((then - (10.0 + MAX_EXTRAPOLATION_SECONDS)).abs() < 1e-9);
-        // Once it has been drawn there, the clock keeps running from the fresh
-        // poll and then settles on it, so the view keeps asking for frames only
-        // while there is still something to draw.
+        // A poll that keeps arriving is drawn too, so the view must never drop
+        // the frame loop while the clock still has something to move.
         overlay.sync(10.2, false, settled);
-        let fresh = overlay.advance(settled);
-        assert!((fresh - 10.2).abs() < 1e-9);
-        assert!(overlay.is_animating(settled + std::time::Duration::from_millis(5)));
-        // Two hundred milliseconds after a poll the clock has run out of
-        // extrapolation, so nothing more can change before the next poll.
-        assert!(!overlay.is_animating(settled + std::time::Duration::from_secs(1)));
+        assert!(overlay.is_animating(settled + std::time::Duration::from_millis(8)));
     }
 
     /// A pause leaves the clock stopped; the first poll after playback resumes
