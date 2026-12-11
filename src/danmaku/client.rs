@@ -9,9 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-// Only the type is needed on the UI side: the client that sends a request is
-// built on the thread that runs it, never here.
-use reqwest::Client;
+// Blocking on purpose: the service is called from a background job, and the
+// desktop UI must never wait on it. The client is only ever built and dropped
+// inside that job, because `reqwest::blocking` creates its own runtime.
+use reqwest::blocking::Client;
 use serde_json::{Value, json};
 
 use super::model::{DanmakuComment, DanmakuMatch, DanmakuMode, DanmakuTrack};
