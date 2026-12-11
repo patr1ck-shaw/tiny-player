@@ -338,9 +338,11 @@ impl PlaybackPage {
         if !elapsed.is_finite() || elapsed <= 0.0 {
             return Some(position);
         }
-        let advanced = timeline.duration.map_or(position + elapsed, |duration| {
-            (position + elapsed).min(duration)
-        });
+        let advanced = timeline
+            .duration
+            .map_or(position + elapsed, |duration| {
+                (position + elapsed).min(duration)
+            });
         Some(advanced)
     }
 
