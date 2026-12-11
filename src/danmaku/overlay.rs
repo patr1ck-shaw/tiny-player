@@ -124,6 +124,16 @@ const MAX_DEFER_SECONDS: f64 = 2.0;
 /// long comment, which is what "overlapping" looks like even though the boxes
 /// never intersect; the rest keeps the two visually apart.
 const SAME_COLOR_REST_SECONDS: f64 = 0.12;
+/// Clearance a same-coloured neighbour has to leave behind the previous
+/// comment, as a share of the frame width.
+///
+/// The rest is turned into seconds with the previous comment's own clock, so it
+/// always covers this many pixels instead of a fixed slice of the travel; the
+/// old shape divided by the frame width, which on a wide frame came out at a
+/// couple of milliseconds and let the two boxes touch anyway.
+const SAME_COLOR_REST_PIXELS: f32 = 0.20;
+/// Smallest same-coloured rest, as a last resort on a very narrow frame.
+const SAME_COLOR_GAP_SECONDS: f64 = 0.05;
 /// Offsets, in outline widths, of the painted copies that form a comment's ring.
 const RING_OFFSETS: [(f32, f32); 4] = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
 
@@ -417,7 +427,13 @@ fn plan_for(
             .map(|(index, state)| {
                 let mut free_at = lane_free_at(state, travel, video, gap);
                 if state.busy && state.color == comment.color {
-                    free_at += travel * SAME_COLOR_REST_SECONDS / (video + state.width).max(1.0);
+                    // `lane_free_at` is exactly where the previous comment's
+                    // drawn tail is, so time is seconds per pixel: walking the
+                    // clearance through it keeps the gap in pixels whatever the
+                    // length of the comment or the width of the frame.
+                    let clearance = f64::from(SAME_COLOR_REST_PIXELS * video_width);
+                    let rest = travel * clearance / (video + state.width).max(1.0);
+                    free_at += rest.max(SAME_COLOR_GAP_SECONDS);
                 }
                 (index, free_at)
             })
@@ -1124,10 +1140,11 @@ mod tests {
             comment(10.05, "bbbb", DanmakuMode::Scroll),
         ]);
         // The lane is still busy, so the second comment is held back until the
-        // first has moved clear and then trails it on the same row.
+        // first has moved clear and then trails it on the same row. The wait is
+        // longer than the same-coloured rest, so the slot is due by now.
         let early = draw(&track, &settings, 10.05, 1200.0, 600.0);
         assert_eq!(early.len(), 1);
-        let placed = draw(&track, &settings, 10.7, 1200.0, 600.0);
+        let placed = draw(&track, &settings, 12.2, 1200.0, 600.0);
         assert_eq!(placed.len(), 2);
         assert_eq!(placed[1].top, placed[0].top);
         assert!(placed[1].left > placed[0].left);
@@ -1150,32 +1167,46 @@ mod tests {
     #[test]
     fn a_same_coloured_neighbour_keeps_its_distance() {
         let mut settings = settings(true);
+        // One lane, so the only way to keep the distance is to push the second
+        // comment back on the same row.
         settings.max_lanes = 1;
         let travel = f64::from(settings.travel_seconds());
+        // Due well inside the first comment's travel, so the start of the
+        // second one is the lane rest and not the wait for the row to clear.
         let due = 10.0 + travel * 0.75;
         let same = track(vec![
             comment(10.0, "aaaa", DanmakuMode::Scroll),
             comment(due, "bbbb", DanmakuMode::Scroll),
         ]);
-        let same_plan = plan(&same, &settings, 1200.0, None);
+        let same_plan = plan(&same, &settings, 1200.0, Some(600.0));
         let first = same_plan.assigned(0).expect("first comment is planned");
         let second = same_plan.assigned(1).expect("second comment is planned");
-        let contrast = track(vec![
-            comment(10.0, "aaaa", DanmakuMode::Scroll),
-            comment(due, "bbbb", DanmakuMode::Scroll),
-        ]);
-        let contrast_plan = plan(&contrast, &settings, 2400.0, None);
-        let contrast_second = contrast_plan
-            .assigned(1)
-            .expect("second comment is planned");
         assert_eq!(first.lane, second.lane);
-        assert_eq!(contrast_second.lane, 0);
-        // PROBE
-        panic!(
-            "PROBE due={due} same={} rest={} contrast={} travel={travel}",
-            second.start,
-            second.start - due,
-            contrast_second.start
+        let rest = second.start - due;
+        assert!(rest >= 0.5, "a same-coloured comment waited only {rest}s");
+        // The clearance is what has to be covered: the previous comment is
+        // `rest * width / travel` pixels further along its way by then.
+        let cleared = rest * 1200.0 / travel;
+        assert!(
+            cleared >= 120.0,
+            "the neighbour was only {cleared:.0}px behind the previous comment"
+        );
+
+        // Another colour due at the same moment is pushed by the lane gap only:
+        // the rest is reserved for the colour it was meant for.
+        let mut other = comment(due, "bbbb", DanmakuMode::Scroll);
+        other.color = 0xff0000;
+        let contrast = plan(
+            &track(vec![comment(10.0, "aaaa", DanmakuMode::Scroll), other]),
+            &settings,
+            1200.0,
+            Some(600.0),
+        );
+        let contrasting_start = contrast.assigned(1).expect("comment is planned").start;
+        let contrasting_rest = contrasting_start - due;
+        assert!(
+            contrasting_rest < rest / 2.0,
+            "another colour waited {contrasting_rest}s, as long as the same-coloured rest"
         );
     }
 
