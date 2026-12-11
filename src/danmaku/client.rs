@@ -25,15 +25,7 @@ pub(crate) struct DanmakuClient {
 
 impl DanmakuClient {
     pub(crate) fn new(settings: &DanmakuSettings) -> Result<Self> {
-        let http = Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .context("无法创建弹幕 HTTP 客户端")?;
-        Ok(Self {
-            http,
-            api_base: settings.api_base.clone(),
-            api_token: settings.api_token.clone(),
-        })
+        Self::built(&settings.api_base, &settings.api_token)
     }
 
     /// `{base}` or `{base}/{token}` depending on whether a token is configured.
@@ -66,6 +58,11 @@ impl DanmakuClient {
     }
 
     /// One round trip: match the title, then fetch the best candidate.
+    ///
+    /// The comment request runs on its own client, built inside the same
+    /// closure that sends it. `reqwest::blocking` creates a runtime per client
+    /// and refuses to build or drop one on a thread that is already driving
+    /// another; a client captured from this scope would do exactly that here.
     pub(crate) fn load_with_matches(
         &self,
         title: &str,
@@ -79,13 +76,28 @@ impl DanmakuClient {
             .first()
             .cloned()
             .ok_or_else(|| anyhow!("弹幕匹配结果为空"))?;
-        let track = self.comments_for(first)?;
+        let track = Self::built(&self.api_base, &self.api_token)?.comments_for(first)?;
         Ok((track, matches))
+    }
+
+    /// Build a client from plain parts, so a call can make its own inside the
+    /// worker thread that is going to use it.
+    fn built(api_base: &str, api_token: &str) -> Result<Self> {
+        let http = Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .context("无法创建弹幕 HTTP 客户端")?;
+        Ok(Self {
+            http,
+            api_base: api_base.to_string(),
+            api_token: api_token.to_string(),
+        })
     }
 
     fn match_episodes(&self, file_name: &str) -> Result<(Vec<DanmakuMatch>, Option<i64>)> {
         let url = self.endpoint("/api/v2/match");
         let body = json!({ "fileName": file_name, "fileHash": "" });
+        tracing::debug!(target: "tiny_player::danmaku", %url, file_name, "matching danmaku");
         let response = self
             .http
             .post(&url)
@@ -93,6 +105,7 @@ impl DanmakuClient {
             .send()
             .with_context(|| format!("请求弹幕匹配失败：{url}"))?;
         if !response.status().is_success() {
+            tracing::warn!(target: "tiny_player::danmaku", %url, status = %response.status(), "matching danmaku failed");
             bail!("弹幕匹配返回 HTTP {}", response.status());
         }
         let payload: Value = response.json().context("弹幕匹配响应不是合法 JSON")?;
@@ -102,6 +115,7 @@ impl DanmakuClient {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if !matched {
+            tracing::warn!(target: "tiny_player::danmaku", %file_name, "service did not match the title");
             bail!("未匹配到弹幕剧集");
         }
         let raw = payload
@@ -120,12 +134,14 @@ impl DanmakuClient {
         let url = self.endpoint(&format!(
             "/api/v2/comment/{episode_id}?format=json&duration=true"
         ));
+        tracing::debug!(target: "tiny_player::danmaku", %url, episode_id, "loading danmaku comments");
         let response = self
             .http
             .get(&url)
             .send()
             .with_context(|| format!("请求弹幕内容失败：{url}"))?;
         if !response.status().is_success() {
+            tracing::warn!(target: "tiny_player::danmaku", %url, status = %response.status(), "loading danmaku comments failed");
             bail!("弹幕内容返回 HTTP {}", response.status());
         }
         let payload: Value = response.json().context("弹幕内容响应不是合法 JSON")?;

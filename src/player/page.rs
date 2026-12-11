@@ -149,6 +149,9 @@ pub struct PlaybackPage {
     danmaku_clock: std::cell::RefCell<crate::danmaku::overlay::DanmakuOverlay>,
     danmaku_request: crate::effects::RequestSlot,
     danmaku_effects: crate::effects::EffectHandle<gpui::Task<()>>,
+    /// Title of the danmaku request in flight, so a repeated load of the same
+    /// title does not restart it.
+    danmaku_title: String,
     /// Title the user typed into the in-player danmaku search box.
     danmaku_query: String,
     /// The search editor handed to the danmaku panel, created lazily because
