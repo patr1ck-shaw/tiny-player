@@ -1163,6 +1163,10 @@ mod tests {
         let first = same_plan.assigned(0).expect("first comment is planned");
         let second = same_plan.assigned(1).expect("second comment is planned");
         assert_eq!(first.lane, second.lane);
+        assert!(
+            second.start < due + f64::from(travel) * 0.5,
+            "`second.start` should come from the rest, not from the deferral"
+        );
         let gap_with_rest = second.start - due;
         assert!(
             gap_with_rest > 0.0,
