@@ -1174,8 +1174,8 @@ mod tests {
         let mut other = comment(due, "bbbb", DanmakuMode::Scroll);
         other.color = 0xff0000;
         let contrasting = track(vec![comment(10.0, "aaaa", DanmakuMode::Scroll), other]);
-        let plan = plan(&contrasting, &settings, 1200.0, None);
-        let contrasting_start = plan.assigned(1).expect("comment is planned").start;
+        let contrast_plan = plan(&contrasting, &settings, 1200.0, None);
+        let contrasting_start = contrast_plan.assigned(1).expect("comment is planned").start;
         assert!(contrasting_start < second.start);
     }
 
@@ -1375,6 +1375,7 @@ mod tests {
             &settings,
             1200.0,
             600.0,
+            false,
         );
         assert!(before.iter().all(|item| item.text.as_ref() != "bbbb"));
         // From its start on it enters at the right edge, on the shared lane.
