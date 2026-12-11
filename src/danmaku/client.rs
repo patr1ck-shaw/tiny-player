@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use reqwest::blocking::Client;
+// Only the type is needed on the UI side: the client that sends a request is
+// built on the thread that runs it, never here.
+use reqwest::Client;
 use serde_json::{Value, json};
 
 use super::model::{DanmakuComment, DanmakuMatch, DanmakuMode, DanmakuTrack};
@@ -51,8 +53,18 @@ impl DanmakuClient {
     }
 
     /// Pull the comments of one explicit candidate.
-    pub(crate) fn comments_for(&self, matched: DanmakuMatch) -> Result<DanmakuTrack> {
+    pub(crate) fn comments_for(mut self, matched: DanmakuMatch) -> Result<DanmakuTrack> {
         let episode_id = matched.episode_id;
+        // The client is not needed past this call, and a client built on one
+        // thread and dropped on another tears down its own runtime there.
+        drop(std::mem::replace(
+            &mut self,
+            Self {
+                http: Client::new(),
+                api_base: String::new(),
+                api_token: String::new(),
+            },
+        ));
         let comments = self.comments(episode_id)?;
         Ok(DanmakuTrack::new(comments, Some(matched.title)).with_episode_id(Some(episode_id)))
     }
@@ -76,7 +88,7 @@ impl DanmakuClient {
             .first()
             .cloned()
             .ok_or_else(|| anyhow!("弹幕匹配结果为空"))?;
-        let track = Self::built(&self.api_base, &self.api_token)?.comments_for(first)?;
+        let track = DanmakuClient::built(&self.api_base, &self.api_token)?.comments_for(first)?;
         Ok((track, matches))
     }
 

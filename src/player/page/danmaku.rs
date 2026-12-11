@@ -33,19 +33,23 @@ impl PlaybackPage {
             self.danmaku.failed("播放标题为空，无法匹配弹幕".into());
             return;
         }
-        let client = match DanmakuClient::new(&settings) {
-            Ok(client) => client,
-            Err(error) => {
-                self.danmaku.failed(format!("{error:#}"));
-                return;
-            }
-        };
+        let api_base = settings.api_base.clone();
+        let api_token = settings.api_token.clone();
         self.danmaku_title = title.clone();
         self.danmaku.begin_loading();
         // A reload keeps the candidates on screen while the request runs.
         self.danmaku.restore_matches(candidates, selected);
         let token = self.danmaku_request.issue();
-        let task = cx.background_spawn(async move { client.load_with_matches(&title) });
+        // The client is created inside the blocking job. `reqwest::blocking`
+        // checks at build time whether it sits in a runtime context and creates
+        // one per client, so building it here would make a client that cannot be
+        // dropped by the worker that uses it.
+        let task = cx.background_spawn(async move {
+            match DanmakuClient::built(&api_base, &api_token) {
+                Ok(client) => client.load_with_matches(&title),
+                Err(error) => Err(error),
+            }
+        });
         self.danmaku_effects
             .replace(cx.spawn(async move |page, cx| {
                 let result = task.await;
@@ -106,21 +110,21 @@ impl PlaybackPage {
             return;
         }
         let settings = DanmakuSettings::get(cx);
-        let client = match DanmakuClient::new(&settings) {
-            Ok(client) => client,
-            Err(error) => {
-                self.danmaku.failed(format!("{error:#}"));
-                cx.notify();
-                return;
-            }
-        };
+        let api_base = settings.api_base.clone();
+        let api_token = settings.api_token.clone();
         // The candidates are what the panel lists, so a re-run keeps them until
         // the new answer arrives instead of blanking the list mid-search.
         let candidates = self.danmaku.matches().to_vec();
         self.danmaku.begin_loading();
         self.danmaku.restore_matches(candidates, None);
         let token = self.danmaku_request.issue();
-        let task = cx.background_spawn(async move { client.search(&query) });
+        // Built in the job, for the same reason as in `begin_danmaku_load`.
+        let task = cx.background_spawn(async move {
+            match DanmakuClient::built(&api_base, &api_token) {
+                Ok(client) => client.search(&query),
+                Err(error) => Err(error),
+            }
+        });
         self.danmaku_effects
             .replace(cx.spawn(async move |page, cx| {
                 let result = task.await;
