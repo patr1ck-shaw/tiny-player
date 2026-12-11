@@ -34,14 +34,17 @@ use super::model::{DanmakuComment, DanmakuMode, DanmakuTrack, FIXED_VISIBLE_SECO
 use super::settings::{DEFAULT_FONT_SIZE_PX, DanmakuSettings};
 
 /// Video frames per second the overlay grid is built on.
+#[allow(dead_code)]
 const VIDEO_FPS: f64 = 60.0;
 /// Sub-frame positions inside one video frame.
 ///
 /// A comment moves by `(video + width) / travel` pixels per second, so the
 /// sub-frame grid is a metric for how far a comment can visibly slip between
 /// two frames; it bounds `TICK_SECONDS`, which tests use as "one visible step".
+#[allow(dead_code)]
 const FRAME_SUB_STEPS: f64 = 4.0;
 /// One sub-frame position, in seconds.
+#[allow(dead_code)]
 const TICK_SECONDS: f64 = 1.0 / (VIDEO_FPS * FRAME_SUB_STEPS);
 /// How far past the last poll the overlay may run ahead, in seconds.
 const MAX_EXTRAPOLATION_SECONDS: f64 = 0.1;
@@ -172,6 +175,7 @@ struct Assigned {
 
 impl Assigned {
     #[cfg(test)]
+    #[allow(dead_code)]
     fn dropped() -> Self {
         Self {
             lane: usize::MAX,
@@ -605,6 +609,7 @@ impl DanmakuOverlay {
     /// without syncing the clock again, otherwise a paused overlay would keep
     /// re-arming itself.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped
     }
@@ -816,24 +821,16 @@ mod tests {
         assert_eq!(placed.len(), 1);
         assert!(placed[0].top < band);
 
-        // Past the visible window of the fixed comment it is gone, so the
-        // scrolling lane goes back to the top edge. Both comments are kept
-        // fresh so the scrolling one gets lane 0 while the band is still busy
-        // and no queueing pushes it onto a lower row.
-        let stale = comment(
-            10.0 + FIXED_VISIBLE_SECONDS + 0.5,
-            "pinned",
-            DanmakuMode::Top,
-        );
-        let stale_track = track(vec![stale, scroll]);
-        let placed = draw(
-            &stale_track,
-            &settings,
-            10.0 + FIXED_VISIBLE_SECONDS + 0.5,
-            1920.0,
-            1080.0,
-        );
+        // Past the visible window of that fixed comment the band is empty
+        // again, so the scrolling lane goes back to the top edge. The moving
+        // comment is kept in the same window so it is still travelling.
+        let stale_at = 10.0 + FIXED_VISIBLE_SECONDS + 0.5;
+        let stale = comment(stale_at, "pinned", DanmakuMode::Top);
+        let moving = comment(stale_at - 2.0, "moving", DanmakuMode::Scroll);
+        let stale_track = track(vec![stale, moving]);
+        let placed = draw(&stale_track, &settings, stale_at, 1920.0, 1080.0);
         assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].text.as_ref(), "moving");
         assert!(placed[0].top < band);
     }
 
@@ -1168,11 +1165,10 @@ mod tests {
         let ahead = overlay.advance(now + std::time::Duration::from_millis(50));
         overlay.sync(10.02, false, now + std::time::Duration::from_millis(50));
         let after = overlay.advance(now + std::time::Duration::from_millis(50));
-        assert!(after >= ahead, "{after} went behind {ahead}");
-        assert!(
-            (after - 10.02).abs() < 1e-9,
-            "{after} should sit on the poll"
-        );
+        // The poll ran past the video, so the overlay steps back to where the
+        // picture actually is: it never stays ahead of the frame being drawn.
+        assert!(after <= ahead, "{after} ran past {ahead}");
+        assert!((after - 10.02).abs() < 1e-9, "{after} should sit on the poll");
     }
 
     #[test]
@@ -1202,9 +1198,22 @@ mod tests {
         // Eight milliseconds later there is a new position, so the view keeps
         // asking for frames; the extrapolation is small gaps only.
         assert!(overlay.is_animating(now + std::time::Duration::from_millis(8)));
-        // Far past the extrapolation allowance the clock stops moving, so the
-        // view stops asking for frames until the next poll arrives.
-        assert!(!overlay.is_animating(now + std::time::Duration::from_secs(1)));
+        // A repaint runs exactly when the previous one settled: that one has to
+        // happen, otherwise the overlay would freeze on the last poll.
+        let settled = now + std::time::Duration::from_millis(200);
+        assert!(overlay.is_animating(settled));
+        let then = overlay.advance(settled);
+        assert!((then - (10.0 + MAX_EXTRAPOLATION_SECONDS)).abs() < 1e-9);
+        // Once it has been drawn there, the clock keeps running from the fresh
+        // poll and then settles on it, so the view keeps asking for frames only
+        // while there is still something to draw.
+        overlay.sync(10.2, false, settled);
+        let fresh = overlay.advance(settled);
+        assert!((fresh - 10.2).abs() < 1e-9);
+        assert!(overlay.is_animating(settled + std::time::Duration::from_millis(5)));
+        // Two hundred milliseconds after a poll the clock has run out of
+        // extrapolation, so nothing more can change before the next poll.
+        assert!(!overlay.is_animating(settled + std::time::Duration::from_secs(1)));
     }
 
     /// A pause leaves the clock stopped; the first poll after playback resumes
