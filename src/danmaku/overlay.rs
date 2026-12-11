@@ -1121,8 +1121,10 @@ mod tests {
         let mut overlay = DanmakuOverlay::new();
         overlay.sync(10.0, false, now);
         overlay.sync(300.0, false, now + std::time::Duration::from_millis(16));
-        assert!((overlay.advance(now + std::time::Duration::from_millis(16)) - 300.0).abs()
-            < TICK_SECONDS);
+        assert!(
+            (overlay.advance(now + std::time::Duration::from_millis(16)) - 300.0).abs()
+                < TICK_SECONDS
+        );
 
         let paused_at = now + std::time::Duration::from_millis(16);
         overlay.sync(300.0, true, paused_at);

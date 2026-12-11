@@ -290,7 +290,11 @@ impl PlaybackPage {
 
     /// Paint a frame that `Render` already built, so one repaint advances the
     /// clock once instead of twice.
-    pub(super) fn render_danmaku_frame(&self, frame: &overlay::DanmakuFrame, cx: &gpui::App) -> AnyElement {
+    pub(super) fn render_danmaku_frame(
+        &self,
+        frame: &overlay::DanmakuFrame,
+        cx: &gpui::App,
+    ) -> AnyElement {
         let settings = DanmakuSettings::get(cx);
         match frame.bounds() {
             Some(bounds) => overlay::render(bounds, &frame.placed, &settings),
@@ -317,8 +321,8 @@ impl PlaybackPage {
             .and_then(|(observed, source)| {
                 aspect_fit_bounds(local_video_viewport_bounds(observed), source)
             });
-        let Some((width, height)) = bounds
-            .map(|bounds| (f32::from(bounds.size.width), f32::from(bounds.size.height)))
+        let Some((width, height)) =
+            bounds.map(|bounds| (f32::from(bounds.size.width), f32::from(bounds.size.height)))
         else {
             return None;
         };
