@@ -379,9 +379,7 @@ fn plan_for(
                 .iter()
                 .take(lanes)
                 .filter(|state| {
-                    state.busy
-                        && (due - state.start) < FIXED_VISIBLE_SECONDS
-                        && state.start <= due
+                    state.busy && (due - state.start) < FIXED_VISIBLE_SECONDS && state.start <= due
                 })
                 .count();
             let total = top_rows.max(bottom_rows).max(busy);
@@ -1380,7 +1378,15 @@ mod tests {
         );
         assert!(before.iter().all(|item| item.text.as_ref() != "bbbb"));
         // From its start on it enters at the right edge, on the shared lane.
-        let shown = layout(&track, &plan, assigned.start, &settings, 1200.0, 600.0, false);
+        let shown = layout(
+            &track,
+            &plan,
+            assigned.start,
+            &settings,
+            1200.0,
+            600.0,
+            false,
+        );
         let waited = shown
             .iter()
             .find(|item| item.text.as_ref() == "bbbb")
@@ -1432,13 +1438,7 @@ mod tests {
         assert!(!plan.covers(&shorter, 1200.0, travel, 2, font));
         // A bigger font measures the comments differently, so the rows the plan
         // reserved are no longer the rows the drawn comments need.
-        assert!(!plan.covers(
-            &shorter,
-            1200.0,
-            travel,
-            settings.lane_limit(),
-            font * 2.0
-        ));
+        assert!(!plan.covers(&shorter, 1200.0, travel, settings.lane_limit(), font * 2.0));
         let longer = track(vec![
             comment(10.0, "one", DanmakuMode::Scroll),
             comment(20.0, "two", DanmakuMode::Scroll),
