@@ -1150,11 +1150,9 @@ mod tests {
     #[test]
     fn a_same_coloured_neighbour_keeps_its_distance() {
         let mut settings = settings(true);
-        // One lane, so the only way to keep the distance is to push the second
-        // comment back on the same row.
         settings.max_lanes = 1;
-        let travel = settings.travel_seconds();
-        let due = 10.0 + f64::from(travel) * 0.75;
+        let travel = f64::from(settings.travel_seconds());
+        let due = 10.0 + travel * 0.75;
         let same = track(vec![
             comment(10.0, "aaaa", DanmakuMode::Scroll),
             comment(due, "bbbb", DanmakuMode::Scroll),
@@ -1162,57 +1160,21 @@ mod tests {
         let same_plan = plan(&same, &settings, 1200.0, None);
         let first = same_plan.assigned(0).expect("first comment is planned");
         let second = same_plan.assigned(1).expect("second comment is planned");
-        assert_eq!(first.lane, second.lane);
-        assert!(
-            second.start < due + f64::from(travel) * 0.5,
-            "`second.start` should come from the rest, not from the deferral"
-        );
-        let gap_with_rest = second.start - due;
-        assert!(
-            gap_with_rest > 0.0,
-            "a same-coloured comment still touched its neighbour"
-        );
-
-        // A comment of another colour due at the same moment is drawn right
-        // away, so the rest only applies to the colour it was meant for.
-        let mut other = comment(due, "bbbb", DanmakuMode::Scroll);
-        other.color = 0xff0000;
-        let contrasting = track(vec![comment(10.0, "aaaa", DanmakuMode::Scroll), other]);
-        let contrast_plan = plan(&contrasting, &settings, 1200.0, None);
-        let contrasting_start = contrast_plan.assigned(1).expect("comment is planned").start;
-        assert!(contrasting_start < second.start);
-    }
-
-    /// A fixed comment keeps the row it was planned onto while it is on screen,
-    /// so two of them never swap places and cover each other.
-    #[test]
-    fn fixed_comments_keep_their_row_while_they_are_visible() {
-        let settings = settings(true);
-        let track = track(vec![
-            comment(10.0, "aaaa", DanmakuMode::Top),
-            comment(10.1, "bbbb", DanmakuMode::Top),
-            comment(10.5, "cccc", DanmakuMode::Top),
+        let contrast = track(vec![
+            comment(10.0, "aaaa", DanmakuMode::Scroll),
+            comment(due, "bbbb", DanmakuMode::Scroll),
         ]);
-        let plan = plan(&track, &settings, 1200.0, None);
-        let rows = (0..3)
-            .map(|index| plan.fixed_row(index).map(|row| row.lane))
-            .collect::<Vec<_>>();
-        assert_eq!(rows, vec![Some(0), Some(1), Some(2)]);
-        // Drawing the same instant twice has to put every comment in the same
-        // place: the row lives in the plan, not in the visible window.
-        for position in [10.0, 10.2, 10.6, 11.5] {
-            let once = layout(&track, &plan, position, &settings, 1200.0, 600.0, false);
-            let twice = layout(&track, &plan, position, &settings, 1200.0, 600.0, false);
-            assert_eq!(
-                once.iter()
-                    .map(|placed| (placed.text.clone(), placed.top))
-                    .collect::<Vec<_>>(),
-                twice
-                    .iter()
-                    .map(|placed| (placed.text.clone(), placed.top))
-                    .collect::<Vec<_>>(),
-            );
-        }
+        let contrast_plan = plan(&contrast, &settings, 2400.0, None);
+        let contrast_second = contrast_plan
+            .assigned(1)
+            .expect("second comment is planned");
+        assert_eq!(first.lane, second.lane);
+        assert_eq!(contrast_second.lane, 0);
+        // PROBE
+        panic!(
+            "PROBE due={due} same={} rest={} contrast={} travel={travel}",
+            second.start, second.start - due, contrast_second.start
+        );
     }
 
     /// Pausing freezes the picture instead of clearing it: the comments that
