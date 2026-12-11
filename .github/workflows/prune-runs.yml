@@ -41,10 +41,12 @@ jobs:
           # Runs are listed newest first, so the first `keep` of each workflow
           # stay and everything after them is deleted.
           gh api --paginate "repos/$GH_REPO/actions/runs?per_page=100" \
-            --jq '.workflow_runs[] | [.workflow_id, .id, .status, .created_at] | @tsv' \
-            > runs.tsv
+            > runs.json
 
-          awk -F'\t' -v keep="$keep" '
+          # One run per line: workflow id, run id, status.
+          jq -r '.workflow_runs[] | "\(.workflow_id) \(.id) \(.status)"' runs.json > runs.tsv
+
+          awk -v keep="$keep" '
             count[$1]++
             count[$1] <= keep { next }
             $3 == "in_progress" || $3 == "queued" || $3 == "waiting" || $3 == "requested" { next }
@@ -64,16 +66,24 @@ jobs:
           fi
 
           failed=0
+          gone=0
           while read -r run_id; do
             [ -n "$run_id" ] || continue
             if gh api -X DELETE "repos/$GH_REPO/actions/runs/$run_id" --silent; then
-              echo "deleted run $run_id"
-            else
+              gone=$((gone + 1))
+              continue
+            fi
+            # A run that vanished between listing and deleting is already gone,
+            # which is exactly what this job wanted, so it is not a failure.
+            if gh api "repos/$GH_REPO/actions/runs/$run_id" >/dev/null 2>&1; then
               echo "could not delete run $run_id" >&2
               failed=$((failed + 1))
+            else
+              gone=$((gone + 1))
             fi
           done < stale.tsv
 
+          echo "deleted $gone run(s)"
           if [ "$failed" -ne 0 ]; then
             echo "$failed run(s) survived the prune" >&2
             exit 1

@@ -824,9 +824,11 @@ mod tests {
         // Past the visible window of that fixed comment the band is empty
         // again, so the scrolling lane goes back to the top edge. The moving
         // comment is kept in the same window so it is still travelling.
-        let stale_at = 10.0 + FIXED_VISIBLE_SECONDS + 0.5;
-        let stale = comment(stale_at, "pinned", DanmakuMode::Top);
-        let moving = comment(stale_at - 2.0, "moving", DanmakuMode::Scroll);
+        // Exactly FIXED_VISIBLE_SECONDS past the pinned moment it is gone, and
+        // a comment that just fell out of its window is still walking left.
+        let stale_at = 10.0 + FIXED_VISIBLE_SECONDS;
+        let stale = comment(10.0, "pinned", DanmakuMode::Top);
+        let moving = comment(stale_at - 1.0, "moving", DanmakuMode::Scroll);
         let stale_track = track(vec![stale, moving]);
         let placed = draw(&stale_track, &settings, stale_at, 1920.0, 1080.0);
         assert_eq!(placed.len(), 1);
