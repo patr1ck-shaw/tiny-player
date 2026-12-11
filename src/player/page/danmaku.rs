@@ -321,8 +321,8 @@ impl PlaybackPage {
             .and_then(|(observed, source)| {
                 aspect_fit_bounds(local_video_viewport_bounds(observed), source)
             });
-        let (width, height) = bounds
-            .map(|bounds| (f32::from(bounds.size.width), f32::from(bounds.size.height)))?;
+        let (width, height) =
+            bounds.map(|bounds| (f32::from(bounds.size.width), f32::from(bounds.size.height)))?;
 
         // The clock lives in the page so every repaint advances the same one;
         // `RefCell` because a repaint only borrows the page immutably.
