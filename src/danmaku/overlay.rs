@@ -1414,6 +1414,7 @@ mod tests {
                 &settings,
                 1200.0,
                 f64::from(settings.travel_seconds().max(1.0)),
+                Some(600.0),
             );
             assert_eq!(
                 layout(&track, &plan, position, &settings, 1200.0, 600.0, false),
