@@ -44,8 +44,7 @@ impl PlaybackPage {
         // runtime per client and refuses to build one inside an async context,
         // so the client is created by the job that is going to use it.
         let request = DanmakuRequest::from_parts(&api_base, &api_token);
-        let task =
-            cx.background_spawn(async move { request.load_with_matches(&title) });
+        let task = cx.background_spawn(async move { request.load_with_matches(&title) });
         self.danmaku_effects
             .replace(cx.spawn(async move |page, cx| {
                 let result = task.await;
