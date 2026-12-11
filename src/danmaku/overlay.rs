@@ -30,9 +30,7 @@ use gpui::{
     TextAlign, canvas, div, point, px, relative, rgba,
 };
 
-use super::model::{
-    DanmakuComment, DanmakuMode, DanmakuTrack, FIXED_VISIBLE_SECONDS,
-};
+use super::model::{DanmakuComment, DanmakuMode, DanmakuTrack, FIXED_VISIBLE_SECONDS};
 use super::settings::{DEFAULT_FONT_SIZE_PX, DanmakuSettings};
 
 /// Video frames per second the overlay grid is built on.
@@ -420,8 +418,7 @@ pub(crate) fn layout(
     };
     let has_fixed_top = fixed_band > 0.0
         && track.comments().iter().any(|comment| {
-            comment.mode == DanmakuMode::Top
-                && is_fixed_on_screen(comment, position_seconds)
+            comment.mode == DanmakuMode::Top && is_fixed_on_screen(comment, position_seconds)
         });
     let band_top = top_margin + if has_fixed_top { fixed_band } else { 0.0 };
     let lanes = lane_count_within(video_height, font_size, band_top, bottom_margin)
@@ -1172,7 +1169,10 @@ mod tests {
         overlay.sync(10.02, false, now + std::time::Duration::from_millis(50));
         let after = overlay.advance(now + std::time::Duration::from_millis(50));
         assert!(after >= ahead, "{after} went behind {ahead}");
-        assert!((after - 10.02).abs() < 1e-9, "{after} should sit on the poll");
+        assert!(
+            (after - 10.02).abs() < 1e-9,
+            "{after} should sit on the poll"
+        );
     }
 
     #[test]
