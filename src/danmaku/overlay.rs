@@ -360,9 +360,7 @@ fn visible_indices(track: &DanmakuTrack, position_seconds: f64, travel: f64) -> 
         }
         let active = match comment.mode {
             DanmakuMode::Scroll => comment.is_active(position_seconds, travel),
-            DanmakuMode::Top | DanmakuMode::Bottom => {
-                is_fixed_on_screen(comment, position_seconds)
-            }
+            DanmakuMode::Top | DanmakuMode::Bottom => is_fixed_on_screen(comment, position_seconds),
         };
         if active {
             indices.push(first + offset);
@@ -1212,7 +1210,8 @@ mod tests {
         // A poll that keeps arriving is drawn too, so the view must never drop
         // the frame loop while the clock still has something to move.
         overlay.sync(10.2, false, settled);
-        assert!(overlay.is_animating(settled + std::time::Duration::from_millis(8)));
+        let soon = settled + std::time::Duration::from_millis(8);
+        assert!(overlay.is_animating(soon));
     }
 
     /// A pause leaves the clock stopped; the first poll after playback resumes
