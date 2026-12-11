@@ -68,6 +68,7 @@ impl PlaybackPage {
             ..PlaybackTimelineState::default()
         };
 
+        let danmaku_title = request.title.to_string();
         let mut page = Self {
             title: request.title,
             video,
@@ -111,7 +112,7 @@ impl PlaybackPage {
                 workspace_identity,
             ),
             danmaku_effects: Default::default(),
-            danmaku_title: request.title.to_string(),
+            danmaku_title,
             danmaku_query,
             danmaku_editor: None,
             danmaku_preview_font_size: None,
