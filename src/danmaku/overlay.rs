@@ -1171,12 +1171,16 @@ mod tests {
         // comment back on the same row.
         settings.max_lanes = 1;
         let travel = f64::from(settings.travel_seconds());
-        // Due well inside the first comment's travel, so the start of the
-        // second one is the lane rest and not the wait for the row to clear.
-        let due = 10.0 + travel * 0.75;
+        // A lane only stays busy while its comment is on screen, so a four
+        // character comment is already gone when the next second starts and
+        // nothing is ever compared. The long comment is what a busy lane is.
+        let long = "很长很长很长很长很长的弹幕很长很长很长很长很长的弹幕";
+        // Due well inside the long comment's travel: the wait of the second one
+        // is then the same-coloured rest, not the moment the row clears.
+        let due = 10.0 + travel * 0.3;
         let same = track(vec![
-            comment(10.0, "aaaa", DanmakuMode::Scroll),
-            comment(due, "bbbb", DanmakuMode::Scroll),
+            comment(10.0, long, DanmakuMode::Scroll),
+            comment(due, long, DanmakuMode::Scroll),
         ]);
         let same_plan = plan(&same, &settings, 1200.0, Some(600.0));
         let first = same_plan.assigned(0).expect("first comment is planned");
@@ -1194,10 +1198,10 @@ mod tests {
 
         // Another colour due at the same moment is pushed by the lane gap only:
         // the rest is reserved for the colour it was meant for.
-        let mut other = comment(due, "bbbb", DanmakuMode::Scroll);
+        let mut other = comment(due, long, DanmakuMode::Scroll);
         other.color = 0xff0000;
         let contrast = plan(
-            &track(vec![comment(10.0, "aaaa", DanmakuMode::Scroll), other]),
+            &track(vec![comment(10.0, long, DanmakuMode::Scroll), other]),
             &settings,
             1200.0,
             Some(600.0),
