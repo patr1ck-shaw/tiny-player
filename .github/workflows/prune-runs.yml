@@ -1,0 +1,80 @@
+name: Prune old runs
+
+# Each release build leaves three workflow runs behind and they pile up fast.
+# This keeps only the newest few runs of every workflow and deletes the rest.
+# Deleting a run also drops the caches and artifacts it was holding.
+on:
+  workflow_dispatch:
+  schedule:
+    # Once a day, well away from the release builds.
+    - cron: "23 19 * * *"
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: prune-runs
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    name: Keep the newest runs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Delete all but the newest runs of every workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          KEEP: "3"
+          DRY_RUN: false
+        run: |
+          set -euo pipefail
+
+          keep="${KEEP:-3}"
+          if ! [ "$keep" -ge 1 ] 2>/dev/null; then
+            echo "KEEP must be a positive number, got '$keep'" >&2
+            exit 1
+          fi
+
+          # Runs are listed newest first, so the first `keep` of each workflow
+          # stay and everything after them is deleted.
+          gh api --paginate "repos/$GH_REPO/actions/runs?per_page=100" \
+            --jq '.workflow_runs[] | [.workflow_id, .id, .status, .created_at] | @tsv' \
+            > runs.tsv
+
+          awk -F'\t' -v keep="$keep" '
+            count[$1]++
+            count[$1] <= keep { next }
+            $3 == "in_progress" || $3 == "queued" || $3 == "waiting" || $3 == "requested" { next }
+            { print $2 }
+          ' runs.tsv > stale.tsv
+
+          total=$(wc -l < stale.tsv | tr -d ' ')
+          echo "Deleting $total run(s), keeping the newest $keep per workflow."
+          if [ "$total" -eq 0 ]; then
+            exit 0
+          fi
+
+          if [ "${DRY_RUN:-false}" = "true" ]; then
+            echo "Dry run, nothing deleted:"
+            cat stale.tsv
+            exit 0
+          fi
+
+          failed=0
+          while read -r run_id; do
+            [ -n "$run_id" ] || continue
+            if gh api -X DELETE "repos/$GH_REPO/actions/runs/$run_id" --silent; then
+              echo "deleted run $run_id"
+            else
+              echo "could not delete run $run_id" >&2
+              failed=$((failed + 1))
+            fi
+          done < stale.tsv
+
+          if [ "$failed" -ne 0 ]; then
+            echo "$failed run(s) survived the prune" >&2
+            exit 1
+          fi
