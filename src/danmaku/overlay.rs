@@ -117,15 +117,12 @@ const LANE_GAP_FONT_FRACTION: f32 = 0.5;
 /// Only reached when a whole burst arrives while every lane is busy; after that
 /// the comment is dropped rather than drawn on top of another one.
 const MAX_DEFER_SECONDS: f64 = 2.0;
-/// Extra rest a lane takes before it hands the row to a comment of the same
-/// colour, as a fraction of the previous comment's own travel time.
+/// Clearance a same-coloured neighbour has to leave behind the previous
+/// comment, as a share of the frame width.
 ///
 /// Two comments of one colour separated only by the lane gap read as a single
 /// long comment, which is what "overlapping" looks like even though the boxes
 /// never intersect; the rest keeps the two visually apart.
-const SAME_COLOR_REST_SECONDS: f64 = 0.12;
-/// Clearance a same-coloured neighbour has to leave behind the previous
-/// comment, as a share of the frame width.
 ///
 /// The rest is turned into seconds with the previous comment's own clock, so it
 /// always covers this many pixels instead of a fixed slice of the travel; the
