@@ -626,6 +626,16 @@ impl DanmakuOverlay {
     }
 }
 
+/// Where and when one repaint happens: everything except the track itself.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameQuery {
+    pub(crate) position_seconds: f64,
+    pub(crate) paused: bool,
+    pub(crate) video_width: f32,
+    pub(crate) video_height: f32,
+    pub(crate) now: Instant,
+}
+
 /// Build one repaint from the polled position.
 ///
 /// Syncs the draw clock, places the comments and says whether another frame is
@@ -634,27 +644,30 @@ pub(crate) fn frame(
     track: &DanmakuTrack,
     plan: &DanmakuPlan,
     overlay: &mut DanmakuOverlay,
-    position_seconds: f64,
-    paused: bool,
+    query: FrameQuery,
     settings: &DanmakuSettings,
-    video_width: f32,
-    video_height: f32,
-    now: Instant,
 ) -> DanmakuFrame {
-    overlay.sync(position_seconds, paused, now);
-    let draw_at = overlay.advance(now);
+    overlay.sync(query.position_seconds, query.paused, query.now);
+    let draw_at = overlay.advance(query.now);
     // The picture is paused, so nothing is moving: an empty frame is the same
     // picture at no cost. Keeping the paused layout every repaint meant shaping
     // every visible comment forever while the video sat still.
-    let placed = if paused {
+    let placed = if query.paused {
         Vec::new()
     } else {
-        layout(track, plan, draw_at, settings, video_width, video_height)
+        layout(
+            track,
+            plan,
+            draw_at,
+            settings,
+            query.video_width,
+            query.video_height,
+        )
     };
     DanmakuFrame {
         placed,
         bounds: None,
-        animating: overlay.is_animating(now),
+        animating: overlay.is_animating(query.now),
     }
 }
 

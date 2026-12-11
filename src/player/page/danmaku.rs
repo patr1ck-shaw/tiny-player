@@ -321,11 +321,8 @@ impl PlaybackPage {
             .and_then(|(observed, source)| {
                 aspect_fit_bounds(local_video_viewport_bounds(observed), source)
             });
-        let Some((width, height)) =
-            bounds.map(|bounds| (f32::from(bounds.size.width), f32::from(bounds.size.height)))
-        else {
-            return None;
-        };
+        let (width, height) = bounds
+            .map(|bounds| (f32::from(bounds.size.width), f32::from(bounds.size.height)))?;
 
         // The clock lives in the page so every repaint advances the same one;
         // `RefCell` because a repaint only borrows the page immutably.
@@ -335,12 +332,14 @@ impl PlaybackPage {
                 track,
                 plan,
                 &mut clock,
-                position,
-                timeline.paused,
+                overlay::FrameQuery {
+                    position_seconds: position,
+                    paused: timeline.paused,
+                    video_width: width,
+                    video_height: height,
+                    now: Instant::now(),
+                },
                 &settings,
-                width,
-                height,
-                Instant::now(),
             )
         })?;
         drop(clock);
