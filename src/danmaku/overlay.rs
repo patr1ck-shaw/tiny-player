@@ -51,6 +51,9 @@ const MAX_EXTRAPOLATION_SECONDS: f64 = 0.1;
 /// A polled position further than this from the clock prediction is a seek or a
 /// stalled poll, not a steady stream.
 const STEADY_TOLERANCE_SECONDS: f64 = 0.3;
+/// A frame moves a comment at most this far; below it another frame would be
+/// invisible, so the overlay stops asking for frames.
+const SETTLED_SECONDS: f64 = 0.0005;
 
 /// One comment placed on screen for a given playback position.
 #[derive(Clone, Debug, PartialEq)]
@@ -114,6 +117,15 @@ const LANE_GAP_FONT_FRACTION: f32 = 0.5;
 /// Only reached when a whole burst arrives while every lane is busy; after that
 /// the comment is dropped rather than drawn on top of another one.
 const MAX_DEFER_SECONDS: f64 = 2.0;
+/// Extra rest a lane takes before it hands the row to a comment of the same
+/// colour, as a fraction of the previous comment's own travel time.
+///
+/// Two comments of one colour separated only by the lane gap read as a single
+/// long comment, which is what "overlapping" looks like even though the boxes
+/// never intersect; the rest keeps the two visually apart.
+const SAME_COLOR_REST_SECONDS: f64 = 0.12;
+/// Offsets, in outline widths, of the painted copies that form a comment's ring.
+const RING_OFFSETS: [(f32, f32); 4] = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
 
 /// Estimated rendered width of a comment, in pixels.
 pub(crate) fn estimated_text_width(text: &str, font_size: f32) -> f32 {
@@ -129,6 +141,25 @@ pub(crate) fn lane_height(font_size: f32) -> f32 {
 /// Height of the band fixed top comments may occupy, in pixels.
 pub(crate) fn fixed_top_band_height(video_height: f32, font_size: f32) -> f32 {
     (video_height * FIXED_TOP_BAND_FRACTION).max(lane_height(font_size))
+}
+
+/// Rows a fixed top comment may use: the band from the top edge down to the
+/// first scrolling lane, clamped by the lane budget.
+///
+/// The plan and the layout both call this, so the row a fixed comment was
+/// planned onto is exactly the row it is drawn on.
+pub(crate) fn fixed_lane_capacity(
+    video_height: f32,
+    font_size: f32,
+    has_fixed_top: bool,
+    band_top: f32,
+) -> usize {
+    let bottom = if has_fixed_top {
+        video_height - band_top
+    } else {
+        0.0
+    };
+    lane_count_within(video_height, font_size, 0.0, bottom)
 }
 
 /// Lanes that fit between `top` and `video_height - bottom` pixels.
@@ -193,6 +224,8 @@ struct LaneState {
     width: f64,
     /// Draw time of the comment now on this lane, in seconds.
     start: f64,
+    /// Colour of the comment now on this lane.
+    color: u32,
 }
 
 impl LaneState {
@@ -201,6 +234,7 @@ impl LaneState {
             busy: false,
             width: 0.0,
             start: f64::NEG_INFINITY,
+            color: 0,
         }
     }
 }
@@ -214,9 +248,15 @@ pub(crate) struct DanmakuPlan {
     /// Per comment, in track order: lane in the even slot (`usize::MAX` when it
     /// was dropped), start time bits in the odd slot.
     entries: Vec<u64>,
+    /// Same layout alongside `entries`, for the comments laid into a fixed
+    /// (top/bottom) row; `u64::MAX` in both slots when the comment is not one.
+    fixed: Vec<u64>,
     width: f32,
     travel: f64,
     lanes: usize,
+    /// Font size the lane checks were measured with: the lane cap alone does
+    /// not describe the check, so a bigger font has to re-plan the rows too.
+    font_size: f32,
 }
 
 impl DanmakuPlan {
@@ -229,20 +269,38 @@ impl DanmakuPlan {
         *self = Self::default();
     }
 
-    /// Whether the plan still describes `track` at this width, speed and lane
-    /// cap; when it does, the overlay reuses it instead of re-planning.
+    /// Whether the plan still describes `track` at this width, speed, lane cap
+    /// and font size; when it does, the overlay reuses it instead of
+    /// re-planning. A font size the plan was not built with means the rows were
+    /// checked against widths that are no longer the ones on screen.
     pub(crate) fn covers(
         &self,
         track: &DanmakuTrack,
         video_width: f32,
         travel: f64,
         lanes: usize,
+        font_size: f32,
     ) -> bool {
         !self.is_empty()
             && self.width == video_width
             && self.travel == travel
             && self.lanes == lanes
+            && self.font_size == font_size
             && self.entries.len() == track.len().saturating_mul(2)
+            && self.fixed.len() == self.entries.len()
+    }
+
+    /// Row and start of the fixed-band comment at `index`.
+    fn fixed_row(&self, index: usize) -> Option<Assigned> {
+        let lane = *self.fixed.get(index.checked_mul(2)?)?;
+        if lane == u64::MAX {
+            return None;
+        }
+        let start = *self.fixed.get(index.checked_mul(2)?.checked_add(1)?)?;
+        Some(Assigned {
+            lane: usize::try_from(lane).unwrap_or(usize::MAX),
+            start: f64::from_bits(start),
+        })
     }
 
     fn assigned(&self, index: usize) -> Option<Assigned> {
@@ -259,20 +317,28 @@ impl DanmakuPlan {
     }
 }
 
-/// Rows for every scrolling comment in the track.
+/// Rows for every comment in the track, scrolling and fixed alike.
 ///
 /// Walks the track from the front instead of from the visible window, so the row
 /// of a comment never depends on where the caller started looking.
+///
+/// `video_height` is what the text is measured with: the lane checks and the
+/// drawn widths have to agree, otherwise a bigger font packs the rows as if the
+/// comments were still small and neighbours end up drawn on top of each other.
+/// `None` keeps the previous plan-font behaviour, for callers that only know the
+/// width.
 pub(crate) fn plan(
     track: &DanmakuTrack,
     settings: &DanmakuSettings,
     video_width: f32,
+    video_height: Option<f32>,
 ) -> DanmakuPlan {
     plan_for(
         track,
         settings,
         video_width,
         f64::from(settings.travel_seconds().max(1.0)),
+        video_height,
     )
 }
 
@@ -281,33 +347,82 @@ fn plan_for(
     settings: &DanmakuSettings,
     video_width: f32,
     travel: f64,
+    video_height: Option<f32>,
 ) -> DanmakuPlan {
+    // The plan owns the lane budget: it must not depend on whether a fixed
+    // comment happens to be on screen, otherwise every comment below the top
+    // band would change row when one appears or leaves.
     let lanes = settings.lane_limit().max(1);
     let video = f64::from(video_width.max(1.0));
     // Comments are measured against the plan while it is built and re-measured
-    // against the real font size while they are drawn; both use the same
-    // estimate, so the gap the plan reserved still holds.
-    let font_size = plan_font_size();
+    // against the real font size while they are drawn; both have to use the
+    // same size, so the distance the plan reserved still holds.
+    let font_size = plan_font_size(video_height);
     let gap = lane_gap(video_width, font_size);
     let mut lane_state = vec![LaneState::free(); lanes];
+    let mut fixed_state = vec![LaneState::free(); lanes];
     let mut entries = Vec::with_capacity(track.len().saturating_mul(2));
+    let mut fixed = Vec::with_capacity(track.len().saturating_mul(2));
+    // Rows taken at the top and at the bottom, so the two fixed bands can be
+    // checked against each other while they are assigned.
+    let mut top_rows = 0usize;
+    let mut bottom_rows = 0usize;
 
     for comment in track.comments() {
+        let due = comment.time_seconds;
         if comment.mode != DanmakuMode::Scroll {
-            // Fixed comments are centred on their own moment; layout picks
-            // their rows while it draws.
-            entries.extend_from_slice(&[0, comment.time_seconds.to_bits()]);
+            entries.extend_from_slice(&[0, due.to_bits()]);
+            // A fixed comment stays where it was put for its whole window, so
+            // the row is part of the plan: picking it while drawing is what let
+            // two fixed comments take turns covering each other.
+            let busy = fixed_state
+                .iter()
+                .take(lanes)
+                .filter(|state| {
+                    state.busy
+                        && (due - state.start) < FIXED_VISIBLE_SECONDS
+                        && state.start <= due
+                })
+                .count();
+            let total = top_rows.max(bottom_rows).max(busy);
+            let row = if lanes == 0 || total >= lanes {
+                // The band is full: this comment waits its turn outside the
+                // picture instead of being drawn on top of another.
+                fixed.extend_from_slice(&[u64::MAX, 0]);
+                continue;
+            } else {
+                total
+            };
+            fixed_state[row] = LaneState {
+                busy: true,
+                width: 0.0,
+                start: due,
+                color: comment.color,
+            };
+            match comment.mode {
+                DanmakuMode::Top => top_rows = top_rows.max(row + 1),
+                _ => bottom_rows = bottom_rows.max(row + 1),
+            }
+            fixed.extend_from_slice(&[row as u64, due.to_bits()]);
             continue;
         }
+        fixed.extend_from_slice(&[u64::MAX, 0]);
         let width = f64::from(estimated_text_width(&comment.text, font_size));
-        let due = comment.time_seconds;
         // The lane that frees up first is the one the comment belongs on. A free
         // lane frees up immediately, so a quiet frame keeps assigning rows from
-        // the top down as it always did.
+        // the top down as it always did. A lane whose previous comment has the
+        // same colour is not chosen: two same-coloured comments touching read as
+        // one long comment, so it waits one round longer instead.
         let (lane, free_at) = lane_state
             .iter()
             .enumerate()
-            .map(|(index, state)| (index, lane_free_at(state, travel, video, gap)))
+            .map(|(index, state)| {
+                let mut free_at = lane_free_at(state, travel, video, gap);
+                if state.busy && state.color == comment.color {
+                    free_at += travel * SAME_COLOR_REST_SECONDS / (video + state.width).max(1.0);
+                }
+                (index, free_at)
+            })
             .min_by(|left, right| left.1.total_cmp(&right.1))
             .unwrap_or((0, f64::NEG_INFINITY));
         // A comment that would have to wait longer than the burst allowance is
@@ -321,15 +436,18 @@ fn plan_for(
             busy: true,
             width,
             start,
+            color: comment.color,
         };
         entries.extend_from_slice(&[lane as u64, start.to_bits()]);
     }
 
     DanmakuPlan {
         entries,
+        fixed,
         width: video_width,
         travel,
         lanes,
+        font_size,
     }
 }
 
@@ -337,9 +455,14 @@ fn plan_for(
 ///
 /// Widths only need to be consistent between planning and drawing, and the
 /// default size keeps the plan independent of the frame height a pristine
-/// window has not reported yet.
-fn plan_font_size() -> f32 {
-    DEFAULT_FONT_SIZE_PX
+/// window has not reported yet. The real height is preferred as soon as it is
+/// known: a plan measured at another size reserves the wrong distance, the
+/// drawn comment is wider than the plan believed and its neighbour overlaps.
+pub(crate) fn plan_font_size(video_height: Option<f32>) -> f32 {
+    video_height
+        .filter(|height| height.is_finite() && *height > 0.0)
+        .map(|height| DanmakuSettings::default().font_size(height))
+        .unwrap_or(DEFAULT_FONT_SIZE_PX)
 }
 
 /// Indices of the comments that may be on screen at `position_seconds`.
@@ -394,6 +517,7 @@ pub(crate) fn layout(
     settings: &DanmakuSettings,
     video_width: f32,
     video_height: f32,
+    paused: bool,
 ) -> Vec<PlacedDanmaku> {
     if track.is_empty()
         || plan.is_empty()
@@ -428,22 +552,36 @@ pub(crate) fn layout(
     let lanes = lane_count_within(video_height, font_size, band_top, bottom_margin)
         .min(settings.lane_limit().max(1));
     // Top fixed comments are limited to the rows between the top edge and the
-    // first scrolling lane, so the two bands can never overlap.
-    let fixed_lanes = if has_fixed_top {
-        lane_count_within(video_height, font_size, 0.0, video_height - band_top)
-    } else {
-        lane_count_within(video_height, font_size, 0.0, 0.0)
-    }
-    .min(settings.lane_limit().max(1));
+    // first scrolling lane, so the two bands can never overlap. The plan sizes
+    // its fixed band with the same helper, so the rows it handed out fit here.
+    let fixed_lanes = fixed_lane_capacity(video_height, font_size, has_fixed_top, band_top);
 
     let mut placed = Vec::new();
-    let mut fixed_top = 0usize;
-    let mut fixed_bottom = 0usize;
+    // Nothing may appear while the picture is held: a comment whose time has
+    // merely been reached keeps waiting until playback moves again, otherwise
+    // pausing would let a whole batch of comments pop in, each one sliding into
+    // the row the previous one still occupies. A comment that was already on
+    // screen stays where it is, so a paused repaint holds the picture.
+    let appearing_allowed = !paused;
+    let mut fixed_seen = false;
     for index in visible_indices(track, position_seconds, travel) {
         let Some(comment) = track.comments().get(index) else {
             continue;
         };
         let Some(assigned) = plan.assigned(index) else {
+            continue;
+        };
+        // A fixed comment owns the row the plan gave it; only scrolling comments
+        // fall back to the plan's lane table below. Re-deriving the row here is
+        // what used to let two fixed comments take turns covering each other as
+        // the visible window shifted.
+        let assigned = match comment.mode {
+            DanmakuMode::Scroll => Some(assigned),
+            _ => plan.fixed_row(index),
+        };
+        let Some(assigned) = assigned else {
+            // A fixed comment the plan had no room for is not drawn on top of
+            // another one; it waits its turn outside the picture.
             continue;
         };
         if assigned.lane == usize::MAX {
@@ -471,6 +609,19 @@ pub(crate) fn layout(
                 if elapsed < 0.0 {
                     continue;
                 }
+                // Nothing may appear while the picture is held: a comment whose
+                // time has been reached keeps waiting until playback moves
+                // again, otherwise pausing let a whole batch pop in, each one
+                // sliding into the row the previous one still occupied. A
+                // comment that was already on screen stays where it is, so a
+                // paused repaint holds the picture instead of emptying it.
+                if !appearing_allowed && elapsed <= 0.0 {
+                    continue;
+                }
+                // A row is measured once per height change, so the band the plan
+                // picked a lane for is the band the comment is drawn in: a lane
+                // past the last one that fits is pooled onto the bottom row
+                // rather than drawn outside the picture.
                 let lane = assigned.lane.min(lanes.saturating_sub(1));
                 placed.push(PlacedDanmaku {
                     text: Arc::clone(&comment.text),
@@ -482,11 +633,16 @@ pub(crate) fn layout(
                 });
             }
             DanmakuMode::Top if fixed_band > 0.0 => {
-                if !is_fixed_on_screen(comment, position_seconds) {
+                if appearing_allowed {
+                    if is_fixed_on_screen(comment, position_seconds) {
+                        fixed_seen = true;
+                    } else {
+                        continue;
+                    }
+                } else if !fixed_seen {
                     continue;
                 }
-                let row = fixed_top.min(fixed_lanes.saturating_sub(1));
-                fixed_top = (fixed_top + 1).min(fixed_lanes.saturating_sub(1));
+                let row = assigned.lane.min(fixed_lanes.saturating_sub(1));
                 placed.push(PlacedDanmaku {
                     text: Arc::clone(&comment.text),
                     color: comment.color,
@@ -497,11 +653,16 @@ pub(crate) fn layout(
                 });
             }
             DanmakuMode::Bottom if fixed_band > 0.0 => {
-                if !is_fixed_on_screen(comment, position_seconds) {
+                if appearing_allowed {
+                    if is_fixed_on_screen(comment, position_seconds) {
+                        fixed_seen = true;
+                    } else {
+                        continue;
+                    }
+                } else if !fixed_seen {
                     continue;
                 }
-                let row = fixed_bottom.min(lanes.saturating_sub(1));
-                fixed_bottom = (fixed_bottom + 1).min(lanes.saturating_sub(1));
+                let row = assigned.lane.min(lanes.saturating_sub(1));
                 placed.push(PlacedDanmaku {
                     text: Arc::clone(&comment.text),
                     color: comment.color,
@@ -561,12 +722,25 @@ impl DanmakuOverlay {
         let first_poll = self.polled_at.is_none();
         let predicted = self.predicted(now);
         let jumped = !first_poll && (position - predicted).abs() > STEADY_TOLERANCE_SECONDS;
-        if jumped || first_poll {
-            // A seek, a stall or the first poll: restart from here in both
-            // directions so the overlay never trails the picture.
+        // Playback stopping is a hold, not a jump: a pause that lasts longer
+        // than the steady tolerance looked exactly like a stalled poll, and
+        // restarting the clock from it made every comment on screen teleport
+        // the moment the video was paused.
+        let holding = self.stopped || paused;
+        if first_poll || (jumped && !holding) || (self.stopped && !paused) {
+            // A seek, the first poll, or a playback that just resumed: restart
+            // from here in both directions so the overlay never trails the
+            // picture. A resume is not a stall – the poll gap that contains the
+            // pause is as long as the pause – and reading it as one kept the
+            // clock at the pre-pause position for good.
             self.shown = position;
             self.target = position;
-        } else if self.stopped || paused {
+        } else if holding {
+            // The picture is held: keep what is drawn, never move backwards.
+            // Resuming is handled above, so a position that caught up during a
+            // pause is still picked up.
+            self.target = self.target.max(position);
+        } else {
             // A pause that ends long after the poll it followed was read as a
             // stall: keep what is drawn, never move backwards.
             self.target = self.target.max(position);
@@ -590,8 +764,20 @@ impl DanmakuOverlay {
     /// time, and rounding a frame that arrives a hair early onto the previous
     /// grid step would repeat the last frame. Distinct frames are the video's
     /// job; the overlay only ever has to keep up with them.
-    pub(crate) fn advance(&self, now: Instant) -> f64 {
-        self.predicted(now).max(self.shown)
+    pub(crate) fn advance(&mut self, now: Instant) -> f64 {
+        // A held picture keeps what was drawn; moving the clock to the newest
+        // target would freeze the comments at the end of the wait instead of
+        // where they actually are.
+        let position = if self.stopped {
+            self.shown
+        } else {
+            self.predicted(now).max(self.shown)
+        };
+        // Remembering what was drawn is what makes a paused repaint idempotent:
+        // the clock is held, so every later frame lays out exactly this position
+        // and nothing on screen moves.
+        self.shown = position;
+        position
     }
 
     /// Whether the next repaint can still differ from this one.
@@ -599,7 +785,10 @@ impl DanmakuOverlay {
         if self.stopped || self.polled_at.is_none() {
             return false;
         }
-        self.advance(now) > self.shown
+        // Comments keep moving after the last poll until the extrapolation is
+        // used up, so the overlay keeps asking for frames until it settles
+        // instead of drawing one frame and freezing until the next poll.
+        self.predicted(now) > self.shown + SETTLED_SECONDS
     }
 
     /// Whether this repaint found the picture **paused**.
@@ -649,21 +838,20 @@ pub(crate) fn frame(
 ) -> DanmakuFrame {
     overlay.sync(query.position_seconds, query.paused, query.now);
     let draw_at = overlay.advance(query.now);
-    // The picture is paused, so nothing is moving: an empty frame is the same
-    // picture at no cost. Keeping the paused layout every repaint meant shaping
-    // every visible comment forever while the video sat still.
-    let placed = if query.paused {
-        Vec::new()
-    } else {
-        layout(
-            track,
-            plan,
-            draw_at,
-            settings,
-            query.video_width,
-            query.video_height,
-        )
-    };
+    // A paused picture shows the comments that were already on screen, frozen
+    // where they are: pausing used to empty the overlay, which reads as the
+    // comments vanishing the moment the video stops. Nothing moves while the
+    // clock is held, so the layout is computed once here and the paused repaint
+    // is a single frame with no further requests behind it.
+    let placed = layout(
+        track,
+        plan,
+        draw_at,
+        settings,
+        query.video_width,
+        query.video_height,
+        query.paused,
+    );
     DanmakuFrame {
         placed,
         bounds: None,
@@ -705,28 +893,30 @@ pub(crate) fn render(
             let mut style = window.text_style();
             style.font_size = px(font_size).into();
             style.line_height = relative(1.0);
-            let mut ring = style.clone();
-            ring.color = Hsla::from(rgba(u32::from(alpha) << 24));
             for item in prepared.iter() {
                 let origin = bounds.origin + point(px(item.left), px(item.top));
                 let text: SharedString = SharedString::from(item.text.to_string());
-                let mut run = style.to_run(text.len());
+                let length = text.len();
                 let anchored = ((item.color & 0xffffff) << 8) | u32::from(alpha);
-                run.color = Hsla::from(rgba(anchored));
-                let runs = [run];
-                let ring_runs = [ring.to_run(text.len())];
-                // The dark ring is a second, offset copy of the same text under
-                // the coloured one: two passes per comment, no outline support
-                // needed from the text system.
-                let ring_at = origin + point(px(outline), px(outline));
-                let ring_line =
-                    window
-                        .text_system()
-                        .shape_line(text.clone(), px(font_size), &ring_runs, None);
-                _ = ring_line.paint(ring_at, line_height, TextAlign::Left, None, window, cx);
+                // The line is shaped exactly once. Text is painted by colour
+                // run, so the ring is one step per comment: white for the four
+                // offset passes (the picture shows through the dark glyph
+                // pixels), coloured for the body. Shaping the ring separately
+                // doubled the shaping cost of every comment on every frame, and
+                // shaping is what kept a dense stretch below the video's frame
+                // rate.
+                let mut ring = style.to_run(length);
+                ring.color = Hsla::from(rgba((0xffffffu32 << 8) | u32::from(alpha)));
+                let mut body = style.to_run(length);
+                body.color = Hsla::from(rgba(anchored));
+                let runs = [ring, body];
                 let line = window
                     .text_system()
                     .shape_line(text, px(font_size), &runs, None);
+                for (dx, dy) in RING_OFFSETS {
+                    let ring_at = origin + point(px(dx * outline), px(dy * outline));
+                    _ = line.paint(ring_at, line_height, TextAlign::Left, None, window, cx);
+                }
                 _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
             }
         },
@@ -771,8 +961,8 @@ mod tests {
         width: f32,
         height: f32,
     ) -> Vec<PlacedDanmaku> {
-        let plan = plan(track, settings, width);
-        layout(track, &plan, position, settings, width, height)
+        let plan = plan(track, settings, width, Some(height));
+        layout(track, &plan, position, settings, width, height, false)
     }
 
     #[test]
@@ -960,6 +1150,113 @@ mod tests {
         assert!(later[0].left < early[0].left);
     }
 
+    /// Two same-coloured comments must not run back to back on one lane: the
+    /// lane gap alone reads as one long comment, which is what "overlapping"
+    /// looks like on screen even though the boxes never touch.
+    #[test]
+    fn a_same_coloured_neighbour_keeps_its_distance() {
+        let mut settings = settings(true);
+        // One lane, so the only way to keep the distance is to push the second
+        // comment back on the same row.
+        settings.max_lanes = 1;
+        let travel = settings.travel_seconds();
+        let due = 10.0 + f64::from(travel) * 0.75;
+        let same = track(vec![
+            comment(10.0, "aaaa", DanmakuMode::Scroll),
+            comment(due, "bbbb", DanmakuMode::Scroll),
+        ]);
+        let plan = plan(&same, &settings, 1200.0, None);
+        let first = plan.assigned(0).expect("first comment is planned");
+        let second = plan.assigned(1).expect("second comment is planned");
+        assert_eq!(first.lane, second.lane);
+        let gap_with_rest = second.start - due;
+        assert!(
+            gap_with_rest > 0.0,
+            "a same-coloured comment still touched its neighbour"
+        );
+
+        // A comment of another colour due at the same moment is drawn right
+        // away, so the rest only applies to the colour it was meant for.
+        let mut other = comment(due, "bbbb", DanmakuMode::Scroll);
+        other.color = 0xff0000;
+        let contrasting = track(vec![comment(10.0, "aaaa", DanmakuMode::Scroll), other]);
+        let plan = plan(&contrasting, &settings, 1200.0, None);
+        let contrasting_start = plan.assigned(1).expect("comment is planned").start;
+        assert!(contrasting_start < second.start);
+    }
+
+    /// A fixed comment keeps the row it was planned onto while it is on screen,
+    /// so two of them never swap places and cover each other.
+    #[test]
+    fn fixed_comments_keep_their_row_while_they_are_visible() {
+        let settings = settings(true);
+        let track = track(vec![
+            comment(10.0, "aaaa", DanmakuMode::Top),
+            comment(10.1, "bbbb", DanmakuMode::Top),
+            comment(10.5, "cccc", DanmakuMode::Top),
+        ]);
+        let plan = plan(&track, &settings, 1200.0, None);
+        let rows = (0..3)
+            .map(|index| plan.fixed_row(index).map(|row| row.lane))
+            .collect::<Vec<_>>();
+        assert_eq!(rows, vec![Some(0), Some(1), Some(2)]);
+        // Drawing the same instant twice has to put every comment in the same
+        // place: the row lives in the plan, not in the visible window.
+        for position in [10.0, 10.2, 10.6, 11.5] {
+            let once = layout(&track, &plan, position, &settings, 1200.0, 600.0, false);
+            let twice = layout(&track, &plan, position, &settings, 1200.0, 600.0, false);
+            assert_eq!(
+                once.iter()
+                    .map(|placed| (placed.text.clone(), placed.top))
+                    .collect::<Vec<_>>(),
+                twice
+                    .iter()
+                    .map(|placed| (placed.text.clone(), placed.top))
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    /// Pausing freezes the picture instead of clearing it: the comments that
+    /// were on screen stay exactly where they were.
+    #[test]
+    fn a_paused_frame_keeps_the_comments_on_screen() {
+        let now = Instant::now();
+        let settings = settings(true);
+        let track = track(vec![comment(10.0, "hello", DanmakuMode::Scroll)]);
+        let plan = plan(&track, &settings, 1200.0, None);
+        let mut overlay = DanmakuOverlay::new();
+        let query = FrameQuery {
+            position_seconds: 12.0,
+            paused: false,
+            video_width: 1200.0,
+            video_height: 600.0,
+            now,
+        };
+        let running = frame(&track, &plan, &mut overlay, query, &settings);
+        assert_eq!(running.placed.len(), 1);
+
+        let paused = frame(
+            &track,
+            &plan,
+            &mut overlay,
+            FrameQuery {
+                paused: true,
+                now: now + std::time::Duration::from_millis(16),
+                ..query
+            },
+            &settings,
+        );
+        assert_eq!(paused.placed.len(), 1, "a pause emptied the overlay");
+        assert!(
+            (paused.placed[0].left - running.placed[0].left).abs() < 1.0,
+            "the comment jumped from {} to {} when the picture paused",
+            running.placed[0].left,
+            paused.placed[0].left
+        );
+        assert!(!paused.animating);
+    }
+
     #[test]
     fn scroll_comments_never_share_a_lane() {
         let settings = settings(true);
@@ -1073,7 +1370,7 @@ mod tests {
             comment(10.0, "aaaa", DanmakuMode::Scroll),
             comment(10.05, "bbbb", DanmakuMode::Scroll),
         ]);
-        let plan = plan(&track, &settings, 1200.0);
+        let plan = plan(&track, &settings, 1200.0, None);
         let assigned = plan.assigned(1).expect("the second comment is planned");
         assert!(assigned.start > 10.05, "the second comment should wait");
         // Right before its start nothing of it may be drawn.
@@ -1087,7 +1384,7 @@ mod tests {
         );
         assert!(before.iter().all(|item| item.text.as_ref() != "bbbb"));
         // From its start on it enters at the right edge, on the shared lane.
-        let shown = layout(&track, &plan, assigned.start, &settings, 1200.0, 600.0);
+        let shown = layout(&track, &plan, assigned.start, &settings, 1200.0, 600.0, false);
         let waited = shown
             .iter()
             .find(|item| item.text.as_ref() == "bbbb")
@@ -1110,7 +1407,7 @@ mod tests {
             comment(10.05, "two", DanmakuMode::Scroll),
             comment(11.0, "three", DanmakuMode::Scroll),
         ]);
-        let plan = plan(&track, &settings, 1200.0);
+        let plan = plan(&track, &settings, 1200.0, None);
         for position in [10.05, 10.3, 10.5, 10.9, 11.2] {
             let fresh = plan_for(
                 &track,
@@ -1119,27 +1416,37 @@ mod tests {
                 f64::from(settings.travel_seconds().max(1.0)),
             );
             assert_eq!(
-                layout(&track, &plan, position, &settings, 1200.0, 600.0),
-                layout(&track, &fresh, position, &settings, 1200.0, 600.0),
+                layout(&track, &plan, position, &settings, 1200.0, 600.0, false),
+                layout(&track, &fresh, position, &settings, 1200.0, 600.0, false),
                 "reusing the plan changed the frame at {position}"
             );
         }
     }
 
     #[test]
-    fn plan_is_reused_only_for_the_same_track_and_width() {
+    fn plan_is_reused_only_for_the_same_track_width_and_font() {
         let settings = settings(true);
         let shorter = track(vec![comment(10.0, "one", DanmakuMode::Scroll)]);
         let travel = f64::from(settings.travel_seconds().max(1.0));
-        let plan = plan(&shorter, &settings, 1200.0);
-        assert!(plan.covers(&shorter, 1200.0, travel, settings.lane_limit()));
-        assert!(!plan.covers(&shorter, 1600.0, travel, settings.lane_limit()));
-        assert!(!plan.covers(&shorter, 1200.0, travel, 2));
+        let plan = plan(&shorter, &settings, 1200.0, None);
+        let font = plan_font_size(None);
+        assert!(plan.covers(&shorter, 1200.0, travel, settings.lane_limit(), font));
+        assert!(!plan.covers(&shorter, 1600.0, travel, settings.lane_limit(), font));
+        assert!(!plan.covers(&shorter, 1200.0, travel, 2, font));
+        // A bigger font measures the comments differently, so the rows the plan
+        // reserved are no longer the rows the drawn comments need.
+        assert!(!plan.covers(
+            &shorter,
+            1200.0,
+            travel,
+            settings.lane_limit(),
+            font * 2.0
+        ));
         let longer = track(vec![
             comment(10.0, "one", DanmakuMode::Scroll),
             comment(20.0, "two", DanmakuMode::Scroll),
         ]);
-        assert!(!plan.covers(&longer, 1200.0, travel, settings.lane_limit()));
+        assert!(!plan.covers(&longer, 1200.0, travel, settings.lane_limit(), font));
     }
 
     /// The clock advances between repaints even while the polled position is
@@ -1177,12 +1484,14 @@ mod tests {
         let now = Instant::now();
         let mut overlay = DanmakuOverlay::new();
         overlay.sync(10.0, false, now);
-        let ahead = overlay.advance(now + std::time::Duration::from_millis(50));
-        overlay.sync(10.02, false, now + std::time::Duration::from_millis(50));
-        let after = overlay.advance(now + std::time::Duration::from_millis(50));
+        let ahead = overlay.advance(now + std::time::Duration::from_secs(1));
+        overlay.sync(10.02, false, now + std::time::Duration::from_secs(1));
+        let after = overlay.advance(now + std::time::Duration::from_secs(1));
         // The poll ran past the video, so the overlay steps back to where the
-        // picture actually is: it never stays ahead of the frame being drawn.
-        assert!(after <= ahead, "{after} ran past {ahead}");
+        // picture actually is: the clock never stays ahead of the frame being
+        // drawn. A late poll is the one case where the position may move
+        // backwards, which is what keeps the drawn comments on the video.
+        assert!(after < ahead, "{after} should step back from {ahead}");
         assert!(
             (after - 10.02).abs() < 1e-9,
             "{after} should sit on the poll"

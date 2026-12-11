@@ -304,9 +304,11 @@ impl PlaybackPage {
 
     /// What the overlay draws this repaint, plus the rectangle it draws into.
     ///
-    /// The lane plan is only rebuilt when the track, the speed or the video
-    /// width changed; every other repaint just advances the overlay clock and
-    /// looks the rows up, which is what keeps a dense stretch at display rate.
+    /// The lane plan is only rebuilt when the track, the speed, the video width
+    /// or the font size changed; every other repaint just advances the overlay
+    /// clock and looks the rows up, which is what keeps a dense stretch at
+    /// display rate. The height is part of it because the text is measured for
+    /// the rows: a plan made for another font size reserves the wrong distance.
     pub(super) fn danmaku_frame(&self, cx: &gpui::App) -> Option<overlay::DanmakuFrame> {
         let settings = DanmakuSettings::get(cx);
         if !settings.overlay_visible() {
@@ -327,21 +329,23 @@ impl PlaybackPage {
         // The clock lives in the page so every repaint advances the same one;
         // `RefCell` because a repaint only borrows the page immutably.
         let mut clock = self.danmaku_clock.borrow_mut();
-        let frame = self.danmaku.with_plan(width, &settings, |track, plan| {
-            overlay::frame(
-                track,
-                plan,
-                &mut clock,
-                overlay::FrameQuery {
-                    position_seconds: position,
-                    paused: timeline.paused,
-                    video_width: width,
-                    video_height: height,
-                    now: Instant::now(),
-                },
-                &settings,
-            )
-        })?;
+        let frame = self
+            .danmaku
+            .with_plan(width, height, &settings, |track, plan| {
+                overlay::frame(
+                    track,
+                    plan,
+                    &mut clock,
+                    overlay::FrameQuery {
+                        position_seconds: position,
+                        paused: timeline.paused,
+                        video_width: width,
+                        video_height: height,
+                        now: Instant::now(),
+                    },
+                    &settings,
+                )
+            })?;
         drop(clock);
         Some(frame.with_bounds(bounds))
     }

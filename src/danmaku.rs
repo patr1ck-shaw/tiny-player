@@ -60,7 +60,8 @@ pub(crate) struct DanmakuState {
 
 impl DanmakuState {
     /// Run `draw` against the lane plan for the current track, computing it only
-    /// when the track, the width, the speed or the lane cap changed.
+    /// when the track, the width, the speed, the lane cap or the font size
+    /// changed.
     ///
     /// The plan is handed out as a `Ref` because a repaint only borrows the page
     /// immutably; it is filled inside the same cell so the borrow stays alive
@@ -68,15 +69,17 @@ impl DanmakuState {
     pub(crate) fn with_plan<R>(
         &self,
         video_width: f32,
+        video_height: f32,
         settings: &DanmakuSettings,
         draw: impl FnOnce(&DanmakuTrack, &overlay::DanmakuPlan) -> R,
     ) -> Option<R> {
         let track = self.track.as_ref()?;
         let travel = f64::from(settings.travel_seconds().max(1.0));
         let lanes = settings.lane_limit().max(1);
+        let font_size = overlay::plan_font_size(Some(video_height));
         let mut plan = self.plan.borrow_mut();
-        if !plan.covers(track, video_width, travel, lanes) {
-            *plan = overlay::plan(track, settings, video_width);
+        if !plan.covers(track, video_width, travel, lanes, font_size) {
+            *plan = overlay::plan(track, settings, video_width, Some(video_height));
         }
         Some(draw(track, &plan))
     }
