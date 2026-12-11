@@ -1159,9 +1159,9 @@ mod tests {
             comment(10.0, "aaaa", DanmakuMode::Scroll),
             comment(due, "bbbb", DanmakuMode::Scroll),
         ]);
-        let plan = plan(&same, &settings, 1200.0, None);
-        let first = plan.assigned(0).expect("first comment is planned");
-        let second = plan.assigned(1).expect("second comment is planned");
+        let same_plan = plan(&same, &settings, 1200.0, None);
+        let first = same_plan.assigned(0).expect("first comment is planned");
+        let second = same_plan.assigned(1).expect("second comment is planned");
         assert_eq!(first.lane, second.lane);
         let gap_with_rest = second.start - due;
         assert!(
