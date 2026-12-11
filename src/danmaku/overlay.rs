@@ -1108,7 +1108,9 @@ mod tests {
         // first to clear the right edge instead of landing on top of it.
         let early = draw(&track, &settings, 10.2, 1200.0, 600.0);
         assert_eq!(early.len(), 1);
-        let placed = draw(&track, &settings, 12.0, 1200.0, 600.0);
+        // The wait is the room a same-coloured neighbour has to leave, so the
+        // second comment only starts a moment after 12.0: give it that moment.
+        let placed = draw(&track, &settings, 12.5, 1200.0, 600.0);
         assert_eq!(placed.len(), 2);
         assert_eq!(placed[1].top, placed[0].top);
         assert!(placed[1].left > placed[0].left);
