@@ -30,7 +30,7 @@ use gpui::{
     TextAlign, canvas, div, point, px, relative, rgba,
 };
 
-use super::model::{DanmakuComment, DanmakuMode, DanmakuTrack, FIXED_VISIBLE_SECONDS};
+use super::model::{DanmakuMode, DanmakuTrack, FIXED_VISIBLE_SECONDS};
 use super::settings::{DEFAULT_FONT_SIZE_PX, DanmakuSettings};
 
 /// Video frames per second the overlay grid is built on.
@@ -217,6 +217,11 @@ pub(crate) struct DanmakuPlan {
 impl DanmakuPlan {
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Forget every row, so the next repaint plans the track it is given.
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
     }
 
     /// Whether the plan still describes `track` at this width, speed and lane
@@ -685,6 +690,7 @@ pub(crate) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::danmaku::model::DanmakuComment;
 
     fn comment(time: f64, text: &str, mode: DanmakuMode) -> DanmakuComment {
         DanmakuComment {
@@ -1078,12 +1084,12 @@ mod tests {
     #[test]
     fn plan_is_reused_only_for_the_same_track_and_width() {
         let settings = settings(true);
-        let track = track(vec![comment(10.0, "one", DanmakuMode::Scroll)]);
+        let shorter = track(vec![comment(10.0, "one", DanmakuMode::Scroll)]);
         let travel = f64::from(settings.travel_seconds().max(1.0));
-        let plan = plan(&track, &settings, 1200.0);
-        assert!(plan.covers(&track, 1200.0, travel, settings.lane_limit()));
-        assert!(!plan.covers(&track, 1600.0, travel, settings.lane_limit()));
-        assert!(!plan.covers(&track, 1200.0, travel, 2));
+        let plan = plan(&shorter, &settings, 1200.0);
+        assert!(plan.covers(&shorter, 1200.0, travel, settings.lane_limit()));
+        assert!(!plan.covers(&shorter, 1600.0, travel, settings.lane_limit()));
+        assert!(!plan.covers(&shorter, 1200.0, travel, 2));
         let longer = track(vec![
             comment(10.0, "one", DanmakuMode::Scroll),
             comment(20.0, "two", DanmakuMode::Scroll),

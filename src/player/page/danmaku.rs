@@ -326,23 +326,23 @@ impl PlaybackPage {
         else {
             return None;
         };
-        let track = self.danmaku.track()?;
-        let plan = self.danmaku.plan_for(width, &settings)?;
 
         // The clock lives in the page so every repaint advances the same one;
         // `RefCell` because a repaint only borrows the page immutably.
         let mut clock = self.danmaku_clock.borrow_mut();
-        let frame = overlay::frame(
-            track,
-            plan,
-            &mut clock,
-            position,
-            timeline.paused,
-            &settings,
-            width,
-            height,
-            Instant::now(),
-        );
+        let frame = self.danmaku.with_plan(width, &settings, |track, plan| {
+            overlay::frame(
+                track,
+                plan,
+                &mut clock,
+                position,
+                timeline.paused,
+                &settings,
+                width,
+                height,
+                Instant::now(),
+            )
+        })?;
         drop(clock);
         Some(frame.with_bounds(bounds))
     }

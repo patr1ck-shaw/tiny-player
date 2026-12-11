@@ -105,6 +105,7 @@ impl PlaybackPage {
             queue_effects,
             gamepad: Default::default(),
             danmaku: Default::default(),
+            danmaku_clock: Default::default(),
             danmaku_request: crate::effects::RequestSlot::new(
                 crate::effects::RequestScope::PlaybackDanmaku,
                 workspace_identity,

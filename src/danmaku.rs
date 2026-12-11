@@ -51,29 +51,37 @@ pub(crate) struct DanmakuState {
     matches: Vec<DanmakuMatch>,
     /// Episode currently on screen, if any.
     selected: Option<i64>,
-    /// Lane plan for [`track`], reused across repaints: planning walks the whole
-    /// track, so doing it per frame is what made a dense stretch stutter.
-    plan: overlay::DanmakuPlan,
+    /// Lane plan for the current track, reused across repaints: planning walks
+    /// the whole track, so doing it per frame is what made a dense stretch
+    /// stutter. A repaint only borrows the page immutably, so the plan is filled
+    /// through a cell.
+    plan: std::cell::RefCell<overlay::DanmakuPlan>,
     /// The overlay's draw clock, which smooths the polled position out to the
     /// display refresh rate.
     clock: overlay::DanmakuOverlay,
 }
 
 impl DanmakuState {
-    /// Lane plan for `track` at this width, speed and lane cap, computing it
-    /// only when the inputs changed.
-    pub(crate) fn plan_for(
-        &mut self,
+    /// Run `draw` against the lane plan for the current track, computing it only
+    /// when the track, the width, the speed or the lane cap changed.
+    ///
+    /// The plan is handed out as a `Ref` because a repaint only borrows the page
+    /// immutably; it is filled inside the same cell so the borrow stays alive
+    /// for exactly one frame.
+    pub(crate) fn with_plan<R>(
+        &self,
         video_width: f32,
         settings: &DanmakuSettings,
-    ) -> Option<&overlay::DanmakuPlan> {
+        draw: impl FnOnce(&DanmakuTrack, &overlay::DanmakuPlan) -> R,
+    ) -> Option<R> {
         let track = self.track.as_ref()?;
         let travel = f64::from(settings.travel_seconds().max(1.0));
         let lanes = settings.lane_limit().max(1);
-        if !self.plan.covers(track, video_width, travel, lanes) {
-            self.plan = overlay::plan(track, settings, video_width);
+        let mut plan = self.plan.borrow_mut();
+        if !plan.covers(track, video_width, travel, lanes) {
+            *plan = overlay::plan(track, settings, video_width);
         }
-        Some(&self.plan)
+        Some(draw(track, &plan))
     }
 
     /// The overlay's clock, so the page can hand it to [`overlay::frame`] once
@@ -105,7 +113,7 @@ impl DanmakuState {
     pub(crate) fn clear(&mut self) {
         self.track = None;
         // The plan describes the comments that were just swapped out.
-        self.plan = Default::default();
+        self.plan.borrow_mut().clear();
         self.error = None;
         self.loading = false;
         self.matches.clear();
@@ -115,7 +123,7 @@ impl DanmakuState {
     pub(crate) fn begin_loading(&mut self) {
         self.track = None;
         // The plan describes the comments that were just swapped out.
-        self.plan = Default::default();
+        self.plan.borrow_mut().clear();
         self.error = None;
         self.loading = true;
         self.matches.clear();
@@ -140,7 +148,7 @@ impl DanmakuState {
     pub(crate) fn loaded(&mut self, track: DanmakuTrack) {
         self.track = Some(track);
         // The plan describes the comments that were just swapped out.
-        self.plan = Default::default();
+        self.plan.borrow_mut().clear();
         self.error = None;
         self.loading = false;
     }
@@ -154,7 +162,7 @@ impl DanmakuState {
     ) {
         self.track = Some(track);
         // The plan describes the comments that were just swapped out.
-        self.plan = Default::default();
+        self.plan.borrow_mut().clear();
         self.error = None;
         self.loading = false;
         self.matches = matches;
@@ -169,7 +177,7 @@ impl DanmakuState {
     pub(crate) fn failed(&mut self, error: String) {
         self.track = None;
         // The plan describes the comments that were just swapped out.
-        self.plan = Default::default();
+        self.plan.borrow_mut().clear();
         self.error = Some(error);
         self.loading = false;
         self.matches.clear();
@@ -180,7 +188,7 @@ impl DanmakuState {
     pub(crate) fn set_error(&mut self, error: String) {
         self.track = None;
         // The plan describes the comments that were just swapped out.
-        self.plan = Default::default();
+        self.plan.borrow_mut().clear();
         self.error = Some(error);
         self.loading = false;
     }
