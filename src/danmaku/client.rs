@@ -82,7 +82,7 @@ impl DanmakuClient {
 
     /// Build a client from plain parts, so a call can make its own inside the
     /// worker thread that is going to use it.
-    fn built(api_base: &str, api_token: &str) -> Result<Self> {
+    pub(crate) fn built(api_base: &str, api_token: &str) -> Result<Self> {
         let http = Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()

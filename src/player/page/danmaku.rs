@@ -40,7 +40,7 @@ impl PlaybackPage {
                 return;
             }
         };
-        self.danmaku_title = title;
+        self.danmaku_title = title.clone();
         self.danmaku.begin_loading();
         // A reload keeps the candidates on screen while the request runs.
         self.danmaku.restore_matches(candidates, selected);
