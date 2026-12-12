@@ -188,13 +188,7 @@ fn paused_seek_to_exact_duration_displays_final_frame_and_finishes_buffering() {
             backend.seek_to(2.0).unwrap();
             assert_target_frame(&wait_for_frame(&mut backend, 2.0), 2.0);
             backend.resume().unwrap();
-            assert!(
-                wait_for_frame_at(&mut backend, 2.1, 2.1)
-                    .pts
-                    .unwrap()
-                    .nsecs
-                    > 2_000_000_000
-            );
+            assert!(wait_for_frame_at(&mut backend, 2.1, 2.1).pts.unwrap().nsecs > 2_000_000_000);
             backend.stop().unwrap();
         }
     }
