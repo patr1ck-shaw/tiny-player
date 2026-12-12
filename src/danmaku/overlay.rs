@@ -967,7 +967,7 @@ pub(crate) fn render(
         },
         move |bounds, prepared, window, cx| {
             paint_comments(
-                window, cx, bounds, prepared, font_size, settings, alpha, outline_px,
+                window, cx, bounds, &prepared, font_size, settings, alpha, outline_px,
             );
         },
     )
