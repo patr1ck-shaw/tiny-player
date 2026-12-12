@@ -1,7 +1,6 @@
 use std::{os::raw::c_int, sync::atomic::AtomicU64, time::Duration};
 
 pub(super) const FALLBACK_AUDIO_OUTPUT_CHANNELS: c_int = 2;
-pub(super) const POSITION_QUERY_INTERVAL: Duration = Duration::from_millis(250);
 pub(super) const DEFAULT_VIDEO_FRAME_DURATION_NSECS: u64 = 1_000_000_000 / 24;
 pub(super) const SCHEDULER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 pub(super) const RPU_MATCH_TOLERANCE: Duration = Duration::from_millis(60);

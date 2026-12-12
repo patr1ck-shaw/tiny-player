@@ -329,7 +329,7 @@ impl PlaybackPage {
     pub(super) fn render_danmaku_overlay(&self, cx: &gpui::App) -> AnyElement {
         let frame = match self.danmaku_frame(cx) {
             Some(frame) => frame,
-            None => return self.empty_danmaku_overlay(),
+            None => return self.empty_danmaku_overlay(""),
         };
         self.render_danmaku_frame(&frame, cx)
     }
@@ -344,7 +344,7 @@ impl PlaybackPage {
         let settings = DanmakuSettings::get(cx);
         match frame.bounds() {
             Some(bounds) => overlay::render(bounds, &frame.placed, &settings),
-            None => self.empty_danmaku_overlay(),
+            None => self.empty_danmaku_overlay(frame.cadence()),
         }
     }
 
@@ -375,6 +375,9 @@ impl PlaybackPage {
         // The clock lives in the page so every repaint advances the same one;
         // `RefCell` because a repaint only borrows the page immutably.
         let mut clock = self.danmaku_clock.borrow_mut();
+        // The clock cannot see how much work a repaint is, only how often one
+        // arrives: handing it what the last frame placed is what lets a heavy
+        // stretch be told apart from a jittery one in the cadence readout.
         let frame = self
             .danmaku
             .with_plan(width, height, &settings, |track, plan| {
@@ -388,10 +391,17 @@ impl PlaybackPage {
                         video_width: width,
                         video_height: height,
                         now: Instant::now(),
+                        // The frame this repaint paints is the one built below,
+                        // and its cost is only known once it is placed: the
+                        // readout therefore reports the previous repaint's.
+                        cost: Some(overlay::RenderCost {
+                            placed: self.danmaku_placed.get(),
+                        }),
                     },
                     &settings,
                 )
             })?;
+        self.danmaku_placed.set(frame.placed.len());
         drop(clock);
         Some(frame.with_bounds(bounds))
     }
@@ -411,7 +421,13 @@ impl PlaybackPage {
         clock.is_animating(Instant::now())
     }
 
-    fn empty_danmaku_overlay(&self) -> AnyElement {
+    /// The overlay node for a repaint that has nothing to paint.
+    ///
+    /// The selector carries the overlay clock's own cadence, so a frame that
+    /// stutters can be measured after the fact from the window tree: a repaint
+    /// rate alone cannot tell a heavy layer from a jittery one.
+    fn empty_danmaku_overlay(&self, cadence: &str) -> AnyElement {
+        let cadence = cadence.to_string();
         let state = if self.danmaku.is_loading() {
             "loading".to_string()
         } else if self.danmaku.error().is_some() {
@@ -429,7 +445,7 @@ impl PlaybackPage {
         };
         div()
             .id("playback-danmaku-overlay-empty")
-            .debug_selector(move || format!("playback-danmaku-overlay-{state}"))
+            .debug_selector(move || format!("playback-danmaku-overlay-{state}-{cadence}"))
             .into_any_element()
     }
 }

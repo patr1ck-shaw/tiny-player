@@ -147,6 +147,8 @@ pub struct PlaybackPage {
     /// The overlay's draw clock. Repaint only borrows the page immutably, so the
     /// clock is advanced through a cell instead of `&mut self`.
     danmaku_clock: std::cell::RefCell<crate::danmaku::overlay::DanmakuOverlay>,
+    /// Comments the last repaint placed, folded into the clock's readout.
+    danmaku_placed: std::cell::Cell<usize>,
     danmaku_request: crate::effects::RequestSlot,
     danmaku_effects: crate::effects::EffectHandle<gpui::Task<()>>,
     /// Title of the danmaku request in flight, so a repeated load of the same

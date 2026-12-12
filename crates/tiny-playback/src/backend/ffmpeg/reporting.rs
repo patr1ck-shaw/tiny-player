@@ -1,11 +1,24 @@
-use std::{sync::mpsc::Sender, time::Instant};
+use std::{
+    sync::mpsc::Sender,
+    time::{Duration, Instant},
+};
 
 use crate::{
     backend::{BackendEvent, BackendEventKind},
     render_host::PlaybackSessionId,
 };
 
-use super::{POSITION_QUERY_INTERVAL, max_optional_seconds, optional_buffered_value_changed};
+/// How often the presented position is reported even when it did not change.
+///
+/// The stream is frame paced while the picture moves; this is only the heartbeat
+/// a consumer needs while a held picture keeps reporting the same position.
+pub(super) const POSITION_REPORT_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Smallest position change that is worth a report of its own, in seconds.
+///
+/// A presented frame is 16 ms apart on a 60 fps title: anything smaller than this
+/// is the same position reported twice, not a move.
+pub(super) const REPOSITION_EPSILON_SECONDS: f64 = 1.0e-4;
 
 #[derive(Default)]
 pub(super) struct PositionReporter {
@@ -14,24 +27,29 @@ pub(super) struct PositionReporter {
 }
 
 impl PositionReporter {
+    /// Report the presented position.
+    ///
+    /// A frame that was presented is exactly the position the picture is at, so
+    /// this reports at most once per frame and never less often than the
+    /// interval below: the interval is the floor, not the resolution. Gating on
+    /// it alone reported a quarter of the presented frames on a 60 fps title,
+    /// which left the consumers of this position guessing in between.
     pub(super) fn report(
         &mut self,
         pts_nsecs: u64,
         session_id: PlaybackSessionId,
         event_tx: &Sender<BackendEvent>,
     ) {
-        if self
-            .last_report
-            .is_some_and(|last| last.elapsed() < POSITION_QUERY_INTERVAL)
-        {
-            return;
-        }
-
         let position = pts_nsecs as f64 / 1_000_000_000.0;
-        if self
+        let changed = !self
             .last_position
-            .is_some_and(|last| (last - position).abs() < 0.05)
-        {
+            .is_some_and(|last| (last - position).abs() < REPOSITION_EPSILON_SECONDS);
+        // Both a changed position and a due interval report, so the stream is
+        // frame paced while it moves and still ticks while the picture holds.
+        let due = !self
+            .last_report
+            .is_some_and(|last| last.elapsed() < POSITION_REPORT_INTERVAL);
+        if !changed && !due {
             return;
         }
 
@@ -119,7 +137,7 @@ impl BufferedReporter {
     ) {
         if self
             .last_report
-            .is_some_and(|last| last.elapsed() < POSITION_QUERY_INTERVAL)
+            .is_some_and(|last| last.elapsed() < POSITION_REPORT_INTERVAL)
         {
             return;
         }
