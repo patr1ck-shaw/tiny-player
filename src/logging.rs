@@ -55,6 +55,51 @@ pub(crate) fn init() -> Option<LoggingGuard> {
     }
 }
 
+const PANIC_LOG_ENV: &str = "TINY_PANIC_LOG";
+
+/// Where a panic message and its backtrace land, next to the playback log.
+pub(crate) fn panic_log_path() -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os(PANIC_LOG_ENV) {
+        return log_file_path_from_value(value);
+    }
+    directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().join("tiny-player/logs/panic.log"))
+}
+
+/// Leave a file behind when the process dies, so a user can report the crash
+/// instead of describing it. The default hook still runs afterwards, so stderr
+/// keeps its usual output when the app is started from a terminal.
+pub(crate) fn install_panic_log() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(path) = panic_log_path() {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+                let location = info
+                    .location()
+                    .map(|location| format!("{}:{}", location.file(), location.line()))
+                    .unwrap_or_else(|| "<unknown>".into());
+                let payload = info
+                    .payload()
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_string())
+                    .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "<non-string payload>".into());
+                let thread = std::thread::current();
+                let name = thread.name().unwrap_or("<unnamed>").to_string();
+                let name = name.as_str();
+                let _ = writeln!(
+                    file,
+                    "=== thread {name} panicked at {location} ===\n{payload}\n{}\n",
+                    std::backtrace::Backtrace::force_capture(),
+                );
+            }
+        }
+        previous(info);
+    }));
+}
+
 pub(crate) fn playback_log_path() -> Option<PathBuf> {
     if let Some(value) = std::env::var_os(LOG_FILE_ENV) {
         return log_file_path_from_value(value);

@@ -47,6 +47,9 @@ pub(crate) fn hide_cursor_until_mouse_moves(cx: &App) {
 }
 
 pub fn run() {
+    // First thing: a crash from here on leaves a file behind instead of a
+    // window that vanishes without a trace.
+    logging::install_panic_log();
     let _log_guard = logging::init();
     let platform = gpui_platform::current_platform(false);
     Application::with_platform(platform.clone())
