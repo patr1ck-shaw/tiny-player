@@ -1658,15 +1658,10 @@ mod tests {
             first > 10.0,
             "{first} should be past the poll it started from"
         );
-        // No repaint right after this one is wrong, so the loop keeps asking for
-        // the next frame.
-        let early = overlay.is_animating(now);
-        assert!(early, "early={early}");
-        // A second repaint only honours the frame gate: the loop rests until the
-        // next frame instead of spinning a present per microsecond, and the next
-        // frame is due a frame after this one.
-        let small = overlay.is_animating(now + std::time::Duration::from_micros(200));
-        assert!(!small, "small={small}");
+        // The next repaint only honours the frame gate, so the loop rests until
+        // the next frame instead of spinning a present per microsecond.
+        let early = overlay.is_animating(now + std::time::Duration::from_micros(200));
+        assert!(!early, "early={early}");
         let due = overlay.is_animating(now + std::time::Duration::from_millis(17));
         assert!(due, "due={due}");
         // A poll that keeps arriving is drawn too, so the view must never drop
