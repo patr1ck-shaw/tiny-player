@@ -87,11 +87,7 @@ fn assert_target_frame(frame: &DecodedFrame, position_seconds: f64) {
     assert_eq!(planes[2].data[0], 128);
 }
 
-fn assert_remains_paused(
-    backend: &mut FfmpegBackend,
-    position_seconds: f64,
-    frame_position_seconds: f64,
-) {
+fn assert_remains_paused(backend: &mut FfmpegBackend, position_seconds: f64, frame_seconds: f64) {
     thread::sleep(Duration::from_millis(100));
     assert!(
         backend
@@ -106,9 +102,9 @@ fn assert_remains_paused(
     assert!(backend.worker.as_ref().unwrap().is_paused());
     assert_eq!(backend.position_seconds, Some(position_seconds));
     assert!(
-        (backend.position_seconds.unwrap() - frame_position_seconds).abs() < 0.5,
+        (backend.position_seconds.unwrap() - frame_seconds).abs() < 0.5,
         "a paused seek reports the frame it displays, not a position far from it: \
-         frame={frame_position_seconds} position={:?}",
+         frame={frame_seconds} position={:?}",
         backend.position_seconds
     );
     assert!(backend.video_output_queue.take_frame().is_none());
