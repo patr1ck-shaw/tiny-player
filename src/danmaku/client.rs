@@ -41,7 +41,7 @@ impl DanmakuRequest {
     /// and that runtime panics when it is created or dropped from a thread that
     /// already drives an async executor, so this must never happen on the UI
     /// thread.
-    fn run<T>(self, f: impl FnOnce(&Client) -> Result<T>) -> Result<T> {
+    fn run<T>(&self, f: impl FnOnce(&Client) -> Result<T>) -> Result<T> {
         let client = Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
