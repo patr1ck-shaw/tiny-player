@@ -1534,6 +1534,7 @@ mod tests {
             video_width: 1200.0,
             video_height: 600.0,
             now,
+            cost: None,
         };
         let running = frame(&track, &plan, &mut overlay, query, &settings);
         assert_eq!(running.placed.len(), 1);
