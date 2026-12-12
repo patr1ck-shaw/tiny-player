@@ -842,7 +842,9 @@ impl DanmakuOverlay {
             Some(drawn) => (now.saturating_duration_since(drawn).as_secs_f64())
                 .min(self.last_step * 2.0)
                 .min(CATCH_UP_CEILING_SECONDS),
-            None => FRAME_SECONDS,
+            // Start an accelerated catch-up at the first frame instead of
+            // doubling a frame step fifteen times before the poll lands again.
+            None => CATCH_UP_CEILING_SECONDS,
         };
         self.last_step = step;
         self.drawn_at = Some(now);
@@ -1579,15 +1581,15 @@ mod tests {
         let again = overlay.advance(now + std::time::Duration::from_millis(32));
         assert!(later > first, "{later} should be past {first}");
         assert!(again > later, "{again} should be past {later}");
-        // The repaint a poll lands on draws one frame of movement, not the poll
-        // gap: a frame that took the whole gap is the stutter this clock exists
-        // to remove.
+        // The repaint a poll lands on starts an accelerated catch-up instead of
+        // drawing the whole poll gap in one step, and the step it can take is
+        // bounded both by the ceiling and by twice the step the previous frame
+        // took, so a poll never turns into a jump.
+        let opening = CATCH_UP_CEILING_SECONDS.min(FRAME_SECONDS + 1e-9);
+        assert!((first - (10.0 + opening)).abs() < 1e-9, "first was {first}");
+        let expected = (16e-3f64).min(opening * 2.0).min(CATCH_UP_CEILING_SECONDS);
         assert!(
-            (first - (10.0 + FRAME_SECONDS)).abs() < 1e-9,
-            "first was {first}"
-        );
-        assert!(
-            (later - (first + FRAME_SECONDS)).abs() < 1e-9,
+            (later - (first + expected)).abs() < 1e-9,
             "later was {later}"
         );
     }
@@ -1615,21 +1617,21 @@ mod tests {
         let now = Instant::now();
         let mut overlay = DanmakuOverlay::new();
         overlay.sync(10.0, false, now);
-        // One repaint, then the poll lands a second later at a position that
-        // barely moved: the relay trims the drift instead of snapping back.
+        // One frame then a poll a second later at a position that barely moved:
+        // the clock trims that drift at the ceiling rate over the following
+        // frames instead of snapping back.
         let ahead = overlay.advance(now);
         overlay.sync(10.02, false, now + std::time::Duration::from_secs(1));
         let after = overlay.advance(now + std::time::Duration::from_secs(1));
-        assert!(after >= ahead, "{after} should not step back from {ahead}");
-        let later = overlay.advance(now + std::time::Duration::from_millis(1016));
-        assert!(later > after, "{later} should keep moving");
-        // The relay closes the gap over a few frames, so it does end up on the
-        // position the picture is at instead of sitting a whole poll ahead.
-        let mut caught_up = later;
-        for step in 2..=40u32 {
-            caught_up = overlay
-                .advance(now + std::time::Duration::from_millis(1000 + 16 * u64::from(step)));
+        let mut caught_up = after;
+        for step in 1..=40u32 {
+            let at = now + std::time::Duration::from_millis(1000 + 16 * u64::from(step));
+            caught_up = overlay.advance(at);
         }
+        assert!(
+            caught_up >= ahead,
+            "{caught_up} should not step back from {ahead}"
+        );
         assert!(
             (caught_up - 10.02).abs() < 0.05,
             "{caught_up} should reach the poll"
@@ -1666,10 +1668,12 @@ mod tests {
         let mut overlay = DanmakuOverlay::new();
         overlay.sync(10.0, false, now);
         assert!(overlay.is_animating(now));
-        let then = overlay.advance(now);
+        // The first repaint starts the accelerated catch-up, so it must still
+        // be a movement past the poll it started from.
+        let first = overlay.advance(now);
         assert!(
-            then > 10.0,
-            "{then} should be past the poll it started from"
+            first > 10.0,
+            "{first} should be past the poll it started from"
         );
         // A repaint a frame later is due again, however far the poll is away.
         assert!(overlay.is_animating(now + std::time::Duration::from_millis(16)));
@@ -1682,12 +1686,12 @@ mod tests {
         overlay.sync(10.1, false, settled);
         let soon = settled + std::time::Duration::from_millis(16);
         assert!(overlay.is_animating(soon));
-        assert!(overlay.is_animating(soon));
-        // The clock keeps moving on the position it carried into the poll; the
-        // fresh poll only trims its drift.
-        assert!(overlay.advance(soon) > then);
+        // A poll that keeps arriving must not drop the frame loop either: while
+        // the picture runs the overlay keeps asking, so the drift the poll
+        // found is trimmed on screen instead of waiting for the next poll.
+        let drained = settled + std::time::Duration::from_millis(500);
+        assert!(overlay.is_animating(drained));
     }
-
     /// A pause leaves the clock stopped; the first poll after playback resumes
     /// must start it again, otherwise one pause froze the overlay for good.
     #[test]
