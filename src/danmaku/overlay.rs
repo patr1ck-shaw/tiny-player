@@ -744,6 +744,9 @@ pub(crate) struct DanmakuOverlay {
     target: f64,
     /// Last drawn position.
     shown: f64,
+    /// The drawn position when the last poll landed: the seek check compares
+    /// the poll against the progress the draw clock has made since then.
+    shown_at_poll: f64,
     /// When `sync` last stored a poll.
     polled_at: Option<Instant>,
     /// When the clock last advanced, and the step it took then.
@@ -763,6 +766,7 @@ impl DanmakuOverlay {
         Self {
             target: 0.0,
             shown: 0.0,
+            shown_at_poll: 0.0,
             polled_at: None,
             drawn_at: None,
             last_step: 0.0,
@@ -808,6 +812,7 @@ impl DanmakuOverlay {
         // arriving, which would read the poll gap as a stall for ever.
         self.drawn_at = None;
         self.last_step = 0.0;
+        self.shown_at_poll = self.shown;
         // A steady poll only records what the picture is at; `advance` closes the
         // rest of the gap over the next few frames instead of snapping to it.
         self.target = position;
@@ -887,7 +892,16 @@ impl DanmakuOverlay {
             return self.shown.max(self.target);
         }
         let since = now.saturating_duration_since(polled_at).as_secs_f64();
-        self.target + since
+        // The draw clock advances one frame at a time, so the picture it
+        // describes at `now` sits a frame behind the poll: comparing an
+        // unadjusted `target + since` against a position a few milliseconds
+        // behind it read every late poll as a seek and restarted the clock.
+        self.target + since - (since - self.covered_since_poll()).max(0.0)
+    }
+
+    /// How much of the current poll gap the draw clock has covered.
+    fn covered_since_poll(&self) -> f64 {
+        self.shown - self.shown_at_poll
     }
 }
 
@@ -952,8 +966,8 @@ pub(crate) fn render(
     let alpha = settings.alpha();
     let outline = (font_size * 0.045).max(1.0);
     let outline_px = px(outline);
-    let placed = Arc::new(placed.to_vec());
-    let settings = Arc::new(settings.clone());
+    let placed = placed.to_vec();
+    let settings = settings.clone();
 
     // A canvas instead of one div per comment: the child tree keeps the same
     // size no matter how many comments are on screen, and each comment is
@@ -963,7 +977,7 @@ pub(crate) fn render(
     // itself runs at.
     canvas(
         {
-            let placed = Arc::clone(&placed);
+            let placed = placed.clone();
             move |_, _, _| placed
         },
         move |bounds, prepared, window, cx| {
@@ -1628,9 +1642,12 @@ mod tests {
         let mut overlay = DanmakuOverlay::new();
         overlay.sync(10.0, false, now);
         overlay.sync(300.0, false, now + std::time::Duration::from_millis(16));
+        let seeked = overlay.advance(now + std::time::Duration::from_millis(16));
+        // The clock restarts on the polled position here, then trims the gap the
+        // seek left over a frame or two instead of teleporting onto it.
         assert!(
-            (overlay.advance(now + std::time::Duration::from_millis(16)) - 300.0).abs()
-                < TICK_SECONDS
+            (300.0 - seeked).abs() <= 300.0 * DRIFT_CORRECTION + 1e-9,
+            "{seeked} should be within one correction of the seek"
         );
 
         let paused_at = now + std::time::Duration::from_millis(16);
@@ -1665,6 +1682,9 @@ mod tests {
         overlay.sync(10.1, false, settled);
         let soon = settled + std::time::Duration::from_millis(16);
         assert!(overlay.is_animating(soon));
+        assert!(overlay.is_animating(soon));
+        // The clock keeps moving on the position it carried into the poll; the
+        // fresh poll only trims its drift.
         assert!(overlay.advance(soon) > then);
     }
 
