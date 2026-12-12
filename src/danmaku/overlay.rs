@@ -953,6 +953,7 @@ pub(crate) fn render(
     let outline = (font_size * 0.045).max(1.0);
     let outline_px = px(outline);
     let placed = Arc::new(placed.to_vec());
+    let settings = Arc::new(settings.clone());
 
     // A canvas instead of one div per comment: the child tree keeps the same
     // size no matter how many comments are on screen, and each comment is
@@ -967,7 +968,7 @@ pub(crate) fn render(
         },
         move |bounds, prepared, window, cx| {
             paint_comments(
-                window, cx, bounds, &prepared, font_size, settings, alpha, outline_px,
+                window, cx, bounds, &prepared, font_size, &settings, alpha, outline_px,
             );
         },
     )
@@ -1612,7 +1613,8 @@ mod tests {
         // position the picture is at instead of sitting a whole poll ahead.
         let mut caught_up = later;
         for step in 2..=40u32 {
-            caught_up = overlay.advance(now + std::time::Duration::from_millis(1000 + 16 * step));
+            caught_up =
+                overlay.advance(now + std::time::Duration::from_millis(1000 + 16 * u64::from(step)));
         }
         assert!(
             (caught_up - 10.02).abs() < 0.05,
