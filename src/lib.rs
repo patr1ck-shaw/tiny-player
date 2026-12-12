@@ -55,6 +55,11 @@ pub fn run() {
     Application::with_platform(platform.clone())
         .with_assets(ProjectAssets::new())
         .run(move |cx| {
+            // Subpixel (ClearType-style) text: the danmaku overlay paints a few
+            // hundred short glyph runs per frame over video, and grayscale
+            // antialiasing at those sizes is what made them look out of focus.
+            // Baked into the glyph atlas once, so it costs nothing per frame.
+            cx.set_text_rendering_mode(gpui::TextRenderingMode::Subpixel);
             cx.set_global(TinyPlatform(platform));
             theme::init(cx);
             Editor::bind_keys(cx);

@@ -133,6 +133,14 @@ const SAME_COLOR_REST_PIXELS: f32 = 0.20;
 const SAME_COLOR_GAP_SECONDS: f64 = 0.05;
 /// Offsets, in outline widths, of the painted copies that form a comment's ring.
 const RING_OFFSETS: [(f32, f32); 4] = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
+/// RGB of the ring a comment is drawn on.
+///
+/// Black, like the subtitles: a white ring under bright body colours washed the
+/// whole comment out on a pale frame and read as the "blur" the player was
+/// reported to have.
+const RING_COLOR_RGB: u32 = 0x000000;
+/// Share of the configured opacity the ring is painted with.
+const RING_ALPHA_PERCENT: u8 = 70;
 
 /// Estimated rendered width of a comment, in pixels.
 pub(crate) fn estimated_text_width(text: &str, font_size: f32) -> f32 {
@@ -881,7 +889,13 @@ pub(crate) fn render(
     let height = f32::from(video_bounds.size.height);
     let font_size = settings.font_size(height);
     let alpha = settings.alpha();
-    let outline = (font_size * 0.06).max(1.0);
+    let outline = (font_size * 0.045).max(1.0);
+    // The ring keeps a bare minimum of body colour in the offsets: stacking
+    // four fully saturated copies of a dense stretch is what the GPU had to
+    // fill per frame, and a lighter copy under the body reads the same.
+    let ring_alpha = (u16::from(alpha) * u16::from(RING_ALPHA_PERCENT) / 100) as u8;
+    let ring_color = Hsla::from(rgba((RING_COLOR_RGB << 8) | u32::from(ring_alpha)));
+    let outline_px = px(outline);
     let placed = Arc::new(placed.to_vec());
 
     // A canvas instead of one div per comment: the child tree keeps the same
@@ -900,29 +914,40 @@ pub(crate) fn render(
             let mut style = window.text_style();
             style.font_size = px(font_size).into();
             style.line_height = relative(1.0);
+            if !settings.font_family.is_empty() {
+                style.font_family = settings.font_family.clone().into();
+            }
+            style.font_weight = gpui::FontWeight::SEMIBOLD;
             for item in prepared.iter() {
-                let origin = bounds.origin + point(px(item.left), px(item.top));
+                // The body is snapped to whole pixels and the ring is threaded
+                // from the same snapped origin. A comment whose body sat on a
+                // fraction of a pixel was rasterised again as a different
+                // subpixel variant on every repaint — the text looked soft and
+                // the glyph cache churned while a dense stretch scrolled.
+                let body_at = bounds.origin
+                    + point(px(item.left.round()), px(item.top.round()));
                 let text: SharedString = SharedString::from(item.text.to_string());
                 let length = text.len();
                 let anchored = ((item.color & 0xffffff) << 8) | u32::from(alpha);
                 // The line is shaped exactly once, with a single run whose
                 // colour is the body colour. The outline is the same glyph
-                // painted five times: four white offsets, whose glyph pixels sit
-                // under the dark body and read as a white ring, then the body.
+                // painted five times: four offsets, whose glyph pixels sit
+                // under the dark body and read as a ring, then the body.
                 // Shaping a second ring run is both a DirectWrite panic (two
                 // runs covering one range) and the reason a dense stretch fell
                 // below the video's frame rate.
-                let mut body = style.to_run(length);
-                body.color = Hsla::from(rgba(anchored));
-                let runs = [body];
+                let mut run = style.to_run(length);
+                run.color = Hsla::from(rgba(anchored));
+                run.background_color = None;
+                let runs = [run];
                 let line = window
                     .text_system()
                     .shape_line(text, px(font_size), &runs, None);
                 for (dx, dy) in RING_OFFSETS {
-                    let ring_at = origin + point(px(dx * outline), px(dy * outline));
+                    let ring_at = body_at + point(outline_px * dx, outline_px * dy);
                     _ = line.paint(ring_at, line_height, TextAlign::Left, None, window, cx);
                 }
-                _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
+                _ = line.paint(body_at, line_height, TextAlign::Left, None, window, cx);
             }
         },
     )

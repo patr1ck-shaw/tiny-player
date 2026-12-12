@@ -187,6 +187,11 @@ pub struct DanmakuSettings {
     /// sync so the settings window and the panel show the same size.
     #[serde(default = "default_font_size_px")]
     pub(crate) font_size_px: f32,
+    /// Font family the overlay shapes its comments with. Empty means the
+    /// application UI font; a named family such as `Microsoft YaHei UI` renders
+    /// CJK comments the way the magic os built-in danmaku does.
+    #[serde(default = "default_font_family")]
+    pub(crate) font_family: String,
     #[serde(default)]
     pub(crate) area: DanmakuArea,
 }
@@ -207,6 +212,10 @@ fn default_font_size_px() -> f32 {
     DEFAULT_FONT_SIZE_PX
 }
 
+fn default_font_family() -> String {
+    DEFAULT_FONT_FAMILY.to_string()
+}
+
 impl Default for DanmakuSettings {
     fn default() -> Self {
         Self {
@@ -220,6 +229,7 @@ impl Default for DanmakuSettings {
             font_scale: DanmakuFontScale::default(),
             max_lanes: DEFAULT_MAX_LANES,
             font_size_px: DEFAULT_FONT_SIZE_PX,
+            font_family: default_font_family(),
             area: DanmakuArea::default(),
         }
     }
@@ -235,6 +245,10 @@ impl DanmakuSettings {
         self.api_token = self.api_token.trim().to_string();
         self.max_lanes = self.max_lanes.clamp(MIN_MAX_LANES, MAX_MAX_LANES);
         self.font_size_px = self.font_size_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX);
+        self.font_family = self.font_family.trim().to_string();
+        if self.font_family.is_empty() {
+            self.font_family = default_font_family();
+        }
         self
     }
 
@@ -352,6 +366,10 @@ pub(crate) const FONT_SIZE_STEP: f32 = 2.0;
 pub(crate) const MIN_FONT_SIZE_PX: f32 = 12.0;
 pub(crate) const MAX_FONT_SIZE_PX: f32 = 48.0;
 pub(crate) const DEFAULT_FONT_SIZE_PX: f32 = 22.0;
+/// Font family the overlay shapes with unless the user picks another one.
+/// A dedicated CJK UI face bent to semibold reads far crisper over video at
+/// danmaku sizes than the compact application default.
+pub(crate) const DEFAULT_FONT_FAMILY: &str = "Microsoft YaHei UI";
 
 #[cfg(test)]
 mod tests {
@@ -363,6 +381,24 @@ mod tests {
         assert!(!settings.enabled);
         assert!(!settings.overlay_visible());
         assert_eq!(settings.api_base, "http://127.0.0.1:9321");
+        assert_eq!(settings.font_family, DEFAULT_FONT_FAMILY);
+    }
+
+    #[test]
+    fn normalization_keeps_a_named_font_family() {
+        let settings = DanmakuSettings {
+            font_family: "  Source Han Sans SC  ".into(),
+            ..DanmakuSettings::default()
+        }
+        .normalized();
+        assert_eq!(settings.font_family, "Source Han Sans SC");
+
+        let blank = DanmakuSettings {
+            font_family: "   ".into(),
+            ..DanmakuSettings::default()
+        }
+        .normalized();
+        assert_eq!(blank.font_family, DEFAULT_FONT_FAMILY);
     }
 
     #[test]
