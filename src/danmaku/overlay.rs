@@ -1662,10 +1662,13 @@ mod tests {
         // the next frame.
         let early = overlay.is_animating(now);
         assert!(early, "early={early}");
-        // But a repaint in the same instant is not: the loop rests until the
-        // next frame instead of spinning a present per microsecond.
-        let tiny = overlay.is_animating(now + std::time::Duration::from_micros(200));
-        assert!(!tiny, "tiny={tiny}");
+        // A second repaint only honours the frame gate: the loop rests until the
+        // next frame instead of spinning a present per microsecond, and the next
+        // frame is due a frame after this one.
+        let small = overlay.is_animating(now + std::time::Duration::from_micros(200));
+        assert!(!small, "small={small}");
+        let due = overlay.is_animating(now + std::time::Duration::from_millis(17));
+        assert!(due, "due={due}");
         // A poll that keeps arriving is drawn too, so the view must never drop
         // the frame loop while the clock still has something to move.
         let settled = now + std::time::Duration::from_millis(100);
