@@ -1608,9 +1608,8 @@ mod tests {
         let now = Instant::now();
         let mut overlay = DanmakuOverlay::new();
         overlay.sync(10.0, false, now);
-        // One frame then a poll a second later at a position that barely moved:
-        // the clock trims that drift over the following frames instead of
-        // snapping back and instead of freezing where the poll found it.
+        // One frame then a poll a second later: the drift that leaves is trimmed
+        // over the following frames instead of snapping back in one step.
         let ahead = overlay.advance(now);
         overlay.sync(10.02, false, now + std::time::Duration::from_secs(1));
         let after = overlay.advance(now + std::time::Duration::from_secs(1));
@@ -1633,11 +1632,10 @@ mod tests {
         overlay.sync(10.0, false, now);
         overlay.sync(300.0, false, now + std::time::Duration::from_millis(16));
         let seeked = overlay.advance(now + std::time::Duration::from_millis(16));
-        // The clock restarts on the polled position here, then trims the gap the
-        // seek left at the limited rate instead of teleporting onto it.
-        let share = (DRIFT_CORRECTION_RATE_SECONDS * DRIFT_CORRECTION).min(1.0);
+        // The clock restarts on the polled position here, then trims what the
+        // seek left instead of teleporting onto it.
         assert!(
-            (300.0 - seeked).abs() <= 300.0 * share + 1e-9,
+            (300.0 - seeked).abs() <= 300.0 * DRIFT_CORRECTION + 1e-9,
             "{seeked} should be within one correction of the seek"
         );
 
