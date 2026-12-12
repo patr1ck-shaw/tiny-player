@@ -967,14 +967,7 @@ pub(crate) fn render(
         },
         move |bounds, prepared, window, cx| {
             paint_comments(
-                window,
-                cx,
-                bounds,
-                prepared,
-                font_size,
-                settings,
-                alpha,
-                outline_px,
+                window, cx, bounds, prepared, font_size, settings, alpha, outline_px,
             );
         },
     )
@@ -1032,8 +1025,12 @@ fn paint_comments(
         run.background_color = None;
         let mut ring_run = ring_style.to_run(length);
         ring_run.background_color = None;
-        let body = window.text_system().shape_line(text.clone(), size, &[run], None);
-        let ring = window.text_system().shape_line(text, size, &[ring_run], None);
+        let body = window
+            .text_system()
+            .shape_line(text.clone(), size, &[run], None);
+        let ring = window
+            .text_system()
+            .shape_line(text, size, &[ring_run], None);
         for (dx, dy) in RING_OFFSETS {
             let ring_at = body_at + point(outline_px * dx, outline_px * dy);
             _ = ring.paint(ring_at, line_height, TextAlign::Left, None, window, cx);
@@ -1570,8 +1567,14 @@ mod tests {
         // The repaint a poll lands on draws one frame of movement, not the poll
         // gap: a frame that took the whole gap is the stutter this clock exists
         // to remove.
-        assert!((first - (10.0 + FRAME_SECONDS)).abs() < 1e-9, "first was {first}");
-        assert!((later - (first + FRAME_SECONDS)).abs() < 1e-9, "later was {later}");
+        assert!(
+            (first - (10.0 + FRAME_SECONDS)).abs() < 1e-9,
+            "first was {first}"
+        );
+        assert!(
+            (later - (first + FRAME_SECONDS)).abs() < 1e-9,
+            "later was {later}"
+        );
     }
 
     /// A frame that arrives a hair before the video's next frame time is drawn
@@ -1645,7 +1648,10 @@ mod tests {
         overlay.sync(10.0, false, now);
         assert!(overlay.is_animating(now));
         let then = overlay.advance(now);
-        assert!(then > 10.0, "{then} should be past the poll it started from");
+        assert!(
+            then > 10.0,
+            "{then} should be past the poll it started from"
+        );
         // A repaint a frame later is due again, however far the poll is away.
         assert!(overlay.is_animating(now + std::time::Duration::from_millis(16)));
         // But a repaint in the same instant is not: the loop rests until the

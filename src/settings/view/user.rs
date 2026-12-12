@@ -12,9 +12,9 @@ use super::controls::{
     danmaku_area_selector, danmaku_font_family_control, danmaku_font_scale_selector,
     danmaku_opacity_selector, danmaku_speed_selector, danmaku_text_control, danmaku_text_input,
     disk_cache_capacity_control, disk_cache_capacity_input, hardware_decode_selector,
-    playback_log_location, settings_category_button, settings_sidebar, subtitle_background_selector,
-    subtitle_outline_selector, subtitle_scale_selector, subtitle_text_color_selector,
-    track_language_selector,
+    playback_log_location, settings_category_button, settings_sidebar,
+    subtitle_background_selector, subtitle_outline_selector, subtitle_scale_selector,
+    subtitle_text_color_selector, track_language_selector,
 };
 use super::dialog::SettingsChanged;
 use crate::ui::{
