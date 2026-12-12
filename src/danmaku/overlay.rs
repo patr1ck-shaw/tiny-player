@@ -50,20 +50,20 @@ const TICK_SECONDS: f64 = 1.0 / (VIDEO_FPS * FRAME_SUB_STEPS);
 /// Share of the poll drift one repaint removes. The poll is coarse, so the
 /// clock trims the error over a few frames instead of snapping to it: one snap
 /// per poll is what read as a low frame rate next to the video.
-const DRIFT_CORRECTION: f64 = 0.2;
-/// One repaint's worth of clock, in seconds, and the gate the view repaints on.
+const DRIFT_CORRECTION: f64 = 0.25;
+/// One repaint's worth of clock, in seconds, the widest step a repaint takes and
+/// the gate the view repaints on.
 ///
-/// The first repaint after a poll covers the poll gap, which is far wider than a
-/// frame, so it draws one frame of movement and the poll that rings next settles
-/// the rest instead of moving the comments a whole polling period at once.
+/// A repaint covers exactly one frame of movement: the drift a poll found is
+/// trimmed on top of that, so the clock neither stalls between polls nor moves a
+/// whole polling period in one step.
 const FRAME_SECONDS: f64 = 1.0 / 60.0;
-/// Widest gap a repaint still covers.
+/// Seconds of drift a single repaint may remove.
 ///
-/// Polls ring far enough apart that a frame which took the whole gap moved a
-/// whole polling period in one step. Past this gap there is nothing worth
-/// drawing before the next poll, so the loop rests on the poll instead of
-/// presenting frames that change nothing.
-const CATCH_UP_CEILING_SECONDS: f64 = 1.0 / 30.0;
+/// Trimming is rate limited so that an overshoot (a late poll, a hitch, a short
+/// pause handled as a hold) is closed over a handful of frames instead of one
+/// visible jump, however long the frame was.
+const DRIFT_CORRECTION_RATE_SECONDS: f64 = 1.0 / 30.0;
 /// A polled position further than this from the clock prediction is a seek or a
 /// stalled poll, not a steady stream.
 const STEADY_TOLERANCE_SECONDS: f64 = 0.3;
@@ -838,30 +838,24 @@ impl DanmakuOverlay {
             self.last_step = 0.0;
             return self.shown;
         }
-        let step = match self.drawn_at {
-            Some(drawn) => (now.saturating_duration_since(drawn).as_secs_f64())
-                .min(self.last_step * 2.0)
-                .min(CATCH_UP_CEILING_SECONDS),
-            // Start an accelerated catch-up at the first frame instead of
-            // doubling a frame step fifteen times before the poll lands again.
-            None => CATCH_UP_CEILING_SECONDS,
-        };
+        // A repaint covers one frame of movement however far the poll is away; it
+        // never takes the poll gap, because a frame that took the gap is exactly
+        // the stutter this clock exists to remove.
+        let step = FRAME_SECONDS;
         self.last_step = step;
         self.drawn_at = Some(now);
-        // A repaint that took far longer than the previous one (a hitch, a
-        // stalled present) catches the overshoot up over the next few frames
-        // instead of leaping in one step, and the poll trims the rest.
         self.shown += step;
-        self.shown += (self.target - self.shown) * DRIFT_CORRECTION;
-        self.shown
-    }
+        // The drift a poll found is trimmed at a limited rate, so a seek or a late
+        // poll never turns the next frame into a jump.
+        let share = (DRIFT_CORRECTION_RATE_SECONDS * DRIFT_CORRECTION).min(1.0);
+        self.shown += (self.target - self.shown) * share;
+        self.shown    }
 
     /// Whether the next repaint can still differ from this one.
     pub(crate) fn is_animating(&self, now: Instant) -> bool {
-        // A running picture is due a repaint as soon as the last one covers a
-        // real frame, however far the next poll is away. A repaint slower than
-        // the ceiling covers nothing new until the poll lands, so the loop rests
-        // there instead of presenting frames that change nothing.
+        // A running picture is due a repaint as soon as the last one is a frame
+        // old, however far the next poll is away: the clock carries its own
+        // movement between polls, so the loop must not rest on the poll.
         if self.stopped || self.polled_at.is_none() {
             return false;
         }
@@ -869,7 +863,7 @@ impl DanmakuOverlay {
             Some(drawn) => now.saturating_duration_since(drawn).as_secs_f64(),
             None => return true,
         };
-        since >= FRAME_SECONDS && since < CATCH_UP_CEILING_SECONDS
+        since >= FRAME_SECONDS
     }
 
     /// Whether this repaint found the picture **paused**.
@@ -1581,17 +1575,13 @@ mod tests {
         let again = overlay.advance(now + std::time::Duration::from_millis(32));
         assert!(later > first, "{later} should be past {first}");
         assert!(again > later, "{again} should be past {later}");
-        // The repaint a poll lands on starts an accelerated catch-up instead of
-        // drawing the whole poll gap in one step, and the step it can take is
-        // bounded both by the ceiling and by twice the step the previous frame
-        // took, so a poll never turns into a jump.
-        let opening = CATCH_UP_CEILING_SECONDS.min(FRAME_SECONDS + 1e-9);
-        assert!((first - (10.0 + opening)).abs() < 1e-9, "first was {first}");
-        let expected = (16e-3f64).min(opening * 2.0).min(CATCH_UP_CEILING_SECONDS);
-        assert!(
-            (later - (first + expected)).abs() < 1e-9,
-            "later was {later}"
-        );
+        // A repaint covers exactly one frame of movement; the drift a poll found
+        // is trimmed on top of it at a limited rate, never as a jump.
+        let share = (DRIFT_CORRECTION_RATE_SECONDS * DRIFT_CORRECTION).min(1.0);
+        let opening = 10.0 + FRAME_SECONDS + (10.0 - (10.0 + FRAME_SECONDS)) * share;
+        assert!((first - opening).abs() < 1e-9, "first was {first}");
+        let second_at = first + FRAME_SECONDS + (10.0 - (first + FRAME_SECONDS)) * share;
+        assert!((later - second_at).abs() < 1e-9, "later was {later}");
     }
 
     /// A frame that arrives a hair before the video's next frame time is drawn
@@ -1618,8 +1608,8 @@ mod tests {
         let mut overlay = DanmakuOverlay::new();
         overlay.sync(10.0, false, now);
         // One frame then a poll a second later at a position that barely moved:
-        // the clock trims that drift at the ceiling rate over the following
-        // frames instead of snapping back.
+        // the clock trims that drift over the following frames instead of
+        // snapping back and instead of freezing where the poll found it.
         let ahead = overlay.advance(now);
         overlay.sync(10.02, false, now + std::time::Duration::from_secs(1));
         let after = overlay.advance(now + std::time::Duration::from_secs(1));
@@ -1629,13 +1619,10 @@ mod tests {
             caught_up = overlay.advance(at);
         }
         assert!(
-            caught_up >= ahead,
-            "{caught_up} should not step back from {ahead}"
-        );
-        assert!(
-            (caught_up - 10.02).abs() < 0.05,
+            (caught_up - 10.02).abs() < 0.02,
             "{caught_up} should reach the poll"
         );
+        assert!(caught_up >= ahead, "{caught_up} should not lag {ahead}");
     }
 
     #[test]
@@ -1646,9 +1633,10 @@ mod tests {
         overlay.sync(300.0, false, now + std::time::Duration::from_millis(16));
         let seeked = overlay.advance(now + std::time::Duration::from_millis(16));
         // The clock restarts on the polled position here, then trims the gap the
-        // seek left over a frame or two instead of teleporting onto it.
+        // seek left at the limited rate instead of teleporting onto it.
+        let share = (DRIFT_CORRECTION_RATE_SECONDS * DRIFT_CORRECTION).min(1.0);
         assert!(
-            (300.0 - seeked).abs() <= 300.0 * DRIFT_CORRECTION + 1e-9,
+            (300.0 - seeked).abs() <= 300.0 * share + 1e-9,
             "{seeked} should be within one correction of the seek"
         );
 
