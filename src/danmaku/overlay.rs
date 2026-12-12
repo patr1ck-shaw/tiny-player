@@ -849,7 +849,8 @@ impl DanmakuOverlay {
         // poll never turns the next frame into a jump.
         let share = (DRIFT_CORRECTION_RATE_SECONDS * DRIFT_CORRECTION).min(1.0);
         self.shown += (self.target - self.shown) * share;
-        self.shown    }
+        self.shown
+    }
 
     /// Whether the next repaint can still differ from this one.
     pub(crate) fn is_animating(&self, now: Instant) -> bool {
