@@ -905,18 +905,16 @@ pub(crate) fn render(
                 let text: SharedString = SharedString::from(item.text.to_string());
                 let length = text.len();
                 let anchored = ((item.color & 0xffffff) << 8) | u32::from(alpha);
-                // The line is shaped exactly once. Text is painted by colour
-                // run, so the ring is one step per comment: white for the four
-                // offset passes (the picture shows through the dark glyph
-                // pixels), coloured for the body. Shaping the ring separately
-                // doubled the shaping cost of every comment on every frame, and
-                // shaping is what kept a dense stretch below the video's frame
-                // rate.
-                let mut ring = style.to_run(length);
-                ring.color = Hsla::from(rgba((0xffffffu32 << 8) | u32::from(alpha)));
+                // The line is shaped exactly once, with a single run whose
+                // colour is the body colour. The outline is the same glyph
+                // painted five times: four white offsets, whose glyph pixels sit
+                // under the dark body and read as a white ring, then the body.
+                // Shaping a second ring run is both a DirectWrite panic (two
+                // runs covering one range) and the reason a dense stretch fell
+                // below the video's frame rate.
                 let mut body = style.to_run(length);
                 body.color = Hsla::from(rgba(anchored));
-                let runs = [ring, body];
+                let runs = [body];
                 let line = window
                     .text_system()
                     .shape_line(text, px(font_size), &runs, None);
