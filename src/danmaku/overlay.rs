@@ -862,9 +862,9 @@ impl DanmakuOverlay {
             return self.shown;
         }
         // Real time since the last repaint is real movement.
-        let since = self
-            .drawn_at
-            .map_or(FRAME_SECONDS, |drawn| now.saturating_duration_since(drawn).as_secs_f64());
+        let since = self.drawn_at.map_or(FRAME_SECONDS, |drawn| {
+            now.saturating_duration_since(drawn).as_secs_f64()
+        });
         let mut step = since.clamp(0.0, MAX_STEP_SECONDS);
         if since > MAX_STEP_SECONDS {
             // A frame that arrives after a hitch shows the picture a frame
