@@ -39,12 +39,27 @@ fn open_video(
             },
         })
         .unwrap();
-    wait_for_frame(&mut backend, 0.0);
+    wait_for_frame_at(&mut backend, 0.0, 0.0);
     backend.pause().unwrap();
     backend
 }
 
-fn wait_for_frame(backend: &mut FfmpegBackend, position_seconds: f64) -> DecodedFrame {
+/// Wait for a frame at exactly `frame_seconds`.
+///
+/// The queue is read against the tail of that frame, so two targets inside the
+/// same frame window cannot pick the wrong one up.
+fn wait_for_frame(backend: &mut FfmpegBackend, frame_seconds: f64) -> DecodedFrame {
+    const FRAME_SECONDS: f64 = 1.0 / 30.0;
+    wait_for_frame_at(backend, frame_seconds, frame_seconds + FRAME_SECONDS * 0.5)
+}
+
+/// Wait for the first frame at or after `position_seconds`, reading the queue
+/// while it is earlier than `window_end_seconds`.
+fn wait_for_frame_at(
+    backend: &mut FfmpegBackend,
+    position_seconds: f64,
+    window_end_seconds: f64,
+) -> DecodedFrame {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         for event in backend.poll_events() {
@@ -58,7 +73,7 @@ fn wait_for_frame(backend: &mut FfmpegBackend, position_seconds: f64) -> Decoded
         if backend.loaded
             && backend.video_output_queue.snapshot().active_session_id == backend.current_session_id
             && let Some(frame) = backend.video_output_queue.take_frame()
-            && frame.pts.unwrap().nsecs >= seconds_to_nsecs(position_seconds)
+            && frame.pts.unwrap().nsecs >= seconds_to_nsecs(window_end_seconds)
         {
             return frame;
         }
@@ -164,16 +179,22 @@ fn paused_seek_to_exact_duration_displays_final_frame_and_finishes_buffering() {
     ] {
         for mode in [PlaybackSeekMode::Precise, PlaybackSeekMode::Fast] {
             let mut backend = open_video(&file, cache);
-            for position in [5.99, 6.0] {
+            for (position, frame_seconds) in [(5.99, 5.9), (6.0, 6.0)] {
                 backend.seek_to_with_mode(position, mode).unwrap();
-                let frame = wait_for_frame(&mut backend, 5.9);
-                assert_target_frame(&frame, 5.9);
-                assert_remains_paused(&mut backend, 5.9);
+                let frame = wait_for_frame(&mut backend, frame_seconds);
+                assert_target_frame(&frame, frame_seconds);
+                assert_remains_paused(&mut backend, frame_seconds);
             }
             backend.seek_to(2.0).unwrap();
             assert_target_frame(&wait_for_frame(&mut backend, 2.0), 2.0);
             backend.resume().unwrap();
-            assert!(wait_for_frame(&mut backend, 2.1).pts.unwrap().nsecs > 2_000_000_000);
+            assert!(
+                wait_for_frame_at(&mut backend, 2.1, 2.1)
+                    .pts
+                    .unwrap()
+                    .nsecs
+                    > 2_000_000_000
+            );
             backend.stop().unwrap();
         }
     }
