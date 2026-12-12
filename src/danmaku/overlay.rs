@@ -1613,8 +1613,8 @@ mod tests {
         // position the picture is at instead of sitting a whole poll ahead.
         let mut caught_up = later;
         for step in 2..=40u32 {
-            caught_up =
-                overlay.advance(now + std::time::Duration::from_millis(1000 + 16 * u64::from(step)));
+            caught_up = overlay
+                .advance(now + std::time::Duration::from_millis(1000 + 16 * u64::from(step)));
         }
         assert!(
             (caught_up - 10.02).abs() < 0.05,
