@@ -51,7 +51,7 @@ use clock::queued_video_target_reached;
 use clock::{MappedTimestamp, WaitStatus, queued_video_coverage_duration};
 use clock::{
     PlaybackScheduler, QueuedVideoFrame, TimestampMapper, duration_nsecs,
-    frame_best_effort_timestamp, frame_decode_error_flags, frame_is_corrupt, max_optional_seconds,
+    frame_best_effort_timestamp, frame_decode_error_flags, frame_is_corrupt,
     nsecs_to_seconds, nsecs_to_timestamp, optional_buffered_value_changed, pts_distance,
     queued_video_duration, queued_video_frames_have_vulkan, queued_video_limit_duration,
     queued_video_limit_frames, queued_video_limit_reached, queued_video_range_span,

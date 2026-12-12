@@ -87,7 +87,11 @@ fn assert_target_frame(frame: &DecodedFrame, position_seconds: f64) {
     assert_eq!(planes[2].data[0], 128);
 }
 
-fn assert_remains_paused(backend: &mut FfmpegBackend, position_seconds: f64) {
+fn assert_remains_paused(
+    backend: &mut FfmpegBackend,
+    position_seconds: f64,
+    frame_position_seconds: f64,
+) {
     thread::sleep(Duration::from_millis(100));
     assert!(
         backend
@@ -101,6 +105,12 @@ fn assert_remains_paused(backend: &mut FfmpegBackend, position_seconds: f64) {
     assert!(backend.paused);
     assert!(backend.worker.as_ref().unwrap().is_paused());
     assert_eq!(backend.position_seconds, Some(position_seconds));
+    assert!(
+        (backend.position_seconds.unwrap() - frame_position_seconds).abs() < 0.5,
+        "a paused seek reports the frame it displays, not a position far from it: \
+         frame={frame_position_seconds} position={:?}",
+        backend.position_seconds
+    );
     assert!(backend.video_output_queue.take_frame().is_none());
 }
 
@@ -116,7 +126,7 @@ fn paused_seek_displays_forward_and_backward_target_frames_without_resuming() {
             backend.seek_to(position_seconds).unwrap();
             let frame = wait_for_frame(&mut backend, position_seconds);
             assert_target_frame(&frame, position_seconds);
-            assert_remains_paused(&mut backend, position_seconds);
+            assert_remains_paused(&mut backend, position_seconds, position_seconds);
         }
         backend.stop().unwrap();
     }
@@ -131,7 +141,7 @@ fn consecutive_paused_seeks_show_the_latest_target_and_resume_from_that_frame() 
     }
     let frame = wait_for_frame(&mut backend, 4.8);
     assert_target_frame(&frame, 4.8);
-    assert_remains_paused(&mut backend, 4.8);
+    assert_remains_paused(&mut backend, 4.8, 4.8);
 
     backend.resume().unwrap();
     let next = wait_for_frame(&mut backend, 4.9);
@@ -148,7 +158,7 @@ fn paused_seek_near_eof_can_seek_again_and_hold_the_final_frame() {
         backend.seek_to(position_seconds).unwrap();
         let frame = wait_for_frame(&mut backend, position_seconds);
         assert_target_frame(&frame, position_seconds);
-        assert_remains_paused(&mut backend, position_seconds);
+        assert_remains_paused(&mut backend, position_seconds, position_seconds);
     }
     backend.stop().unwrap();
 }
@@ -166,7 +176,7 @@ fn paused_seek_to_exact_duration_displays_final_frame_and_finishes_buffering() {
                 backend.seek_to_with_mode(position, mode).unwrap();
                 let frame = wait_for_frame(&mut backend, 5.9);
                 assert_target_frame(&frame, 5.9);
-                assert_remains_paused(&mut backend, position);
+                assert_remains_paused(&mut backend, position, 5.9);
             }
             backend.seek_to(2.0).unwrap();
             assert_target_frame(&wait_for_frame(&mut backend, 2.0), 2.0);
