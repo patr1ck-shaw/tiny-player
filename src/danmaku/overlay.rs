@@ -8,10 +8,11 @@
 //!   the same assignment instead of inventing a new one. It only runs again when
 //!   the track, the speed or the video width changes.
 //! * [`DanmakuOverlay`] owns the draw clock: the player polls the backend a few
-//!   times per second but the overlay repaints at display refresh rate, so the
-//!   polled position is extrapolated to the next repaint and snapped to a
-//!   sub-frame grid. Without that the comments jump by a whole poll interval
-//!   every repaint, which reads as a low frame rate next to the video.
+//!   times per second but the overlay repaints at display refresh rate, so every
+//!   repaint advances the clock by its own frame time and a poll only trims the
+//!   small drift it found. Snapping to a poll instead moved the comments a whole
+//!   poll interval at once every poll, which read as a low frame rate next to the
+//!   video.
 //!
 //! Two rules keep a dense frame honest:
 //!
@@ -46,14 +47,26 @@ const FRAME_SUB_STEPS: f64 = 4.0;
 /// One sub-frame position, in seconds.
 #[allow(dead_code)]
 const TICK_SECONDS: f64 = 1.0 / (VIDEO_FPS * FRAME_SUB_STEPS);
-/// How far past the last poll the overlay may run ahead, in seconds.
-const MAX_EXTRAPOLATION_SECONDS: f64 = 0.1;
+/// Share of the poll drift one repaint removes. The poll is coarse, so the
+/// clock trims the error over a few frames instead of snapping to it: one snap
+/// per poll is what read as a low frame rate next to the video.
+const DRIFT_CORRECTION: f64 = 0.2;
+/// One repaint's worth of clock, in seconds, and the gate the view repaints on.
+///
+/// The first repaint after a poll covers the poll gap, which is far wider than a
+/// frame, so it draws one frame of movement and the poll that rings next settles
+/// the rest instead of moving the comments a whole polling period at once.
+const FRAME_SECONDS: f64 = 1.0 / 60.0;
+/// Widest gap a repaint still covers.
+///
+/// Polls ring far enough apart that a frame which took the whole gap moved a
+/// whole polling period in one step. Past this gap there is nothing worth
+/// drawing before the next poll, so the loop rests on the poll instead of
+/// presenting frames that change nothing.
+const CATCH_UP_CEILING_SECONDS: f64 = 1.0 / 30.0;
 /// A polled position further than this from the clock prediction is a seek or a
 /// stalled poll, not a steady stream.
 const STEADY_TOLERANCE_SECONDS: f64 = 0.3;
-/// A frame moves a comment at most this far; below it another frame would be
-/// invisible, so the overlay stops asking for frames.
-const SETTLED_SECONDS: f64 = 0.0005;
 
 /// One comment placed on screen for a given playback position.
 #[derive(Clone, Debug, PartialEq)]
@@ -132,15 +145,34 @@ const SAME_COLOR_REST_PIXELS: f32 = 0.20;
 /// Smallest same-coloured rest, as a last resort on a very narrow frame.
 const SAME_COLOR_GAP_SECONDS: f64 = 0.05;
 /// Offsets, in outline widths, of the painted copies that form a comment's ring.
-const RING_OFFSETS: [(f32, f32); 4] = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
-/// RGB of the ring a comment is drawn on.
+///
+/// Eight directions instead of four: the four axis-aligned copies alone leave
+/// the diagonal corners of every glyph open, which on a dense frame reads as a
+/// ragged, soft edge rather than an outline.
+const RING_OFFSETS: [(f32, f32); 8] = [
+    (1.0, 0.0),
+    (-1.0, 0.0),
+    (0.0, 1.0),
+    (0.0, -1.0),
+    (DIAGONAL, DIAGONAL),
+    (DIAGONAL, -DIAGONAL),
+    (-DIAGONAL, DIAGONAL),
+    (-DIAGONAL, -DIAGONAL),
+];
+/// Offset of the diagonal ring copies, as a share of one outline width.
+const DIAGONAL: f32 = 0.75;
+/// RGB the ring is drawn with.
 ///
 /// Black, like the subtitles: a white ring under bright body colours washed the
 /// whole comment out on a pale frame and read as the "blur" the player was
 /// reported to have.
 const RING_COLOR_RGB: u32 = 0x000000;
-/// Share of the configured opacity the ring is painted with.
-const RING_ALPHA_PERCENT: u8 = 70;
+/// Opacity the ring is painted at, out of 255.
+///
+/// The ring does not follow the configured comment opacity: it is the contrast
+/// the text sits on, and a ring faded with the body stops separating the glyph
+/// from a bright frame exactly when the body is faintest.
+const RING_ALPHA: u8 = 200;
 
 /// Estimated rendered width of a comment, in pixels.
 pub(crate) fn estimated_text_width(text: &str, font_size: f32) -> f32 {
@@ -701,16 +733,22 @@ pub(crate) fn layout(
 /// monotonic draw position.
 ///
 /// The player polls the backend a few times per second, far below the rate the
-/// overlay repaints at. Extrapolating the last poll against the wall clock and
-/// snapping to a sub-frame grid gives every repaint a distinct position, without
-/// ever stepping backwards on a late poll.
+/// overlay repaints at. Every repaint therefore advances the clock by the time
+/// since the previous repaint, so the position is continuous and a poll only
+/// trims the small drift it found. Extrapolating a single poll instead left the
+/// overlay frozen for the rest of every poll gap, which read as a low frame rate
+/// next to the video.
 #[derive(Clone, Debug)]
 pub(crate) struct DanmakuOverlay {
     /// Last polled position.
     target: f64,
-    /// Last drawn position, never allowed to run backwards.
+    /// Last drawn position.
     shown: f64,
+    /// When `sync` last stored a poll.
     polled_at: Option<Instant>,
+    /// When the clock last advanced, and the step it took then.
+    drawn_at: Option<Instant>,
+    last_step: f64,
     stopped: bool,
 }
 
@@ -726,6 +764,8 @@ impl DanmakuOverlay {
             target: 0.0,
             shown: 0.0,
             polled_at: None,
+            drawn_at: None,
+            last_step: 0.0,
             // A freshly opened playback is running until a poll says otherwise;
             // starting stopped meant the first poll after a seek was read as a
             // stall and the overlay froze for as long as the last pause lasted.
@@ -734,6 +774,11 @@ impl DanmakuOverlay {
     }
 
     /// Feed the freshly polled position; `paused` holds the clock still.
+    ///
+    /// A steady poll never moves `shown` on its own: the drift it found is
+    /// trimmed frame by frame in [`Self::advance`], so the drawn position stays
+    /// continuous across polls. A seek or a resume does restart it here, because
+    /// neither has anything in common with the position drawn a moment ago.
     pub(crate) fn sync(&mut self, position: f64, paused: bool, now: Instant) {
         if !position.is_finite() || position < 0.0 {
             return;
@@ -745,65 +790,79 @@ impl DanmakuOverlay {
         // than the steady tolerance looked exactly like a stalled poll, and
         // restarting the clock from it made every comment on screen teleport
         // the moment the video was paused.
-        let holding = self.stopped || paused;
-        if first_poll || (jumped && !holding) || (self.stopped && !paused) {
+        let resumed = self.stopped && !paused;
+        if first_poll || jumped || resumed {
             // A seek, the first poll, or a playback that just resumed: restart
-            // from here in both directions so the overlay never trails the
-            // picture. A resume is not a stall – the poll gap that contains the
-            // pause is as long as the pause – and reading it as one kept the
-            // clock at the pre-pause position for good.
+            // from here so the overlay never trails the picture. A resume is not
+            // a stall – the poll gap that contains the pause is as long as the
+            // pause – and reading it as one kept the clock at the pre-pause
+            // position for good.
             self.shown = position;
-            self.target = position;
-        } else if holding {
-            // The picture is held: keep what is drawn, never move backwards.
-            // Resuming is handled above, so a position that caught up during a
-            // pause is still picked up.
-            self.target = self.target.max(position);
-        } else {
-            // A steady stream: never move backwards, and never run ahead of the
-            // position the picture is actually at. When the last poll is late
-            // the prediction ran past the video, so the shifted draw position
-            // has to step back by the same amount; otherwise the overlay would
-            // sit forever ahead of the picture.
-            self.shown = predicted.min(position);
-            self.target = position;
+        } else if paused {
+            // The picture is held: keep what is drawn, never move backwards, but
+            // pick up a position that caught up while it was held.
+            self.shown = self.shown.max(position);
         }
+        // A poll opens a fresh catch-up budget: the next repaint starts at one
+        // frame instead of inheriting the step a repaint took while no poll was
+        // arriving, which would read the poll gap as a stall for ever.
+        self.drawn_at = None;
+        self.last_step = 0.0;
+        // A steady poll only records what the picture is at; `advance` closes the
+        // rest of the gap over the next few frames instead of snapping to it.
+        self.target = position;
         self.polled_at = Some(now);
         self.stopped = paused;
     }
 
     /// The draw position at `now`.
     ///
-    /// A frame drawn at `now` shows the picture at `now`, so the position is
-    /// not snapped to the overlay's own grid: at 60 fps the grid is the frame
-    /// time, and rounding a frame that arrives a hair early onto the previous
-    /// grid step would repeat the last frame. Distinct frames are the video's
-    /// job; the overlay only ever has to keep up with them.
+    /// A frame drawn at `now` shows the picture as far as `now`, so the clock
+    /// advances by the real frame time and lets the poll trim its share of the
+    /// drift. A small correction on every frame is invisible; a single snap per
+    /// poll is exactly the stutter that reads as a low frame rate, and a frame
+    /// that had to wait for the poll is a frame that never happened.
     pub(crate) fn advance(&mut self, now: Instant) -> f64 {
         // A held picture keeps what was drawn; moving the clock to the newest
         // target would freeze the comments at the end of the wait instead of
         // where they actually are.
-        let position = if self.stopped {
-            self.shown
-        } else {
-            self.predicted(now).max(self.shown)
+        if self.stopped || self.polled_at.is_none() {
+            // A held picture restarts the catch-up budget: the first frame after
+            // playback resumes is a first step again, not a stalled one.
+            self.drawn_at = Some(now);
+            self.last_step = 0.0;
+            return self.shown;
+        }
+        let step = match self.drawn_at {
+            Some(drawn) => (now.saturating_duration_since(drawn).as_secs_f64())
+                .min(self.last_step * 2.0)
+                .min(CATCH_UP_CEILING_SECONDS),
+            None => FRAME_SECONDS,
         };
-        // Remembering what was drawn is what makes a paused repaint idempotent:
-        // the clock is held, so every later frame lays out exactly this position
-        // and nothing on screen moves.
-        self.shown = position;
-        position
+        self.last_step = step;
+        self.drawn_at = Some(now);
+        // A repaint that took far longer than the previous one (a hitch, a
+        // stalled present) catches the overshoot up over the next few frames
+        // instead of leaping in one step, and the poll trims the rest.
+        self.shown += step;
+        self.shown += (self.target - self.shown) * DRIFT_CORRECTION;
+        self.shown
     }
 
     /// Whether the next repaint can still differ from this one.
     pub(crate) fn is_animating(&self, now: Instant) -> bool {
+        // A running picture is due a repaint as soon as the last one covers a
+        // real frame, however far the next poll is away. A repaint slower than
+        // the ceiling covers nothing new until the poll lands, so the loop rests
+        // there instead of presenting frames that change nothing.
         if self.stopped || self.polled_at.is_none() {
             return false;
         }
-        // Comments keep moving after the last poll until the extrapolation is
-        // used up, so the overlay keeps asking for frames until it settles
-        // instead of drawing one frame and freezing until the next poll.
-        self.predicted(now) > self.shown + SETTLED_SECONDS
+        let since = match self.drawn_at {
+            Some(drawn) => now.saturating_duration_since(drawn).as_secs_f64(),
+            None => return true,
+        };
+        since >= FRAME_SECONDS && since < CATCH_UP_CEILING_SECONDS
     }
 
     /// Whether this repaint found the picture **paused**.
@@ -818,6 +877,8 @@ impl DanmakuOverlay {
         self.stopped
     }
 
+    /// The position the last poll implies, used only to recognise a seek: the
+    /// draw clock itself is driven by [`Self::advance`], never by this.
     fn predicted(&self, now: Instant) -> f64 {
         let Some(polled_at) = self.polled_at else {
             return self.shown;
@@ -826,7 +887,7 @@ impl DanmakuOverlay {
             return self.shown.max(self.target);
         }
         let since = now.saturating_duration_since(polled_at).as_secs_f64();
-        self.target + since.min(MAX_EXTRAPOLATION_SECONDS)
+        self.target + since
     }
 }
 
@@ -890,11 +951,6 @@ pub(crate) fn render(
     let font_size = settings.font_size(height);
     let alpha = settings.alpha();
     let outline = (font_size * 0.045).max(1.0);
-    // The ring keeps a bare minimum of body colour in the offsets: stacking
-    // four fully saturated copies of a dense stretch is what the GPU had to
-    // fill per frame, and a lighter copy under the body reads the same.
-    let ring_alpha = (u16::from(alpha) * u16::from(RING_ALPHA_PERCENT) / 100) as u8;
-    let ring_color = Hsla::from(rgba((RING_COLOR_RGB << 8) | u32::from(ring_alpha)));
     let outline_px = px(outline);
     let placed = Arc::new(placed.to_vec());
 
@@ -910,45 +966,16 @@ pub(crate) fn render(
             move |_, _, _| placed
         },
         move |bounds, prepared, window, cx| {
-            let line_height = px(font_size);
-            let mut style = window.text_style();
-            style.font_size = px(font_size).into();
-            style.line_height = relative(1.0);
-            if !settings.font_family.is_empty() {
-                style.font_family = settings.font_family.clone().into();
-            }
-            style.font_weight = gpui::FontWeight::SEMIBOLD;
-            for item in prepared.iter() {
-                // The body is snapped to whole pixels and the ring is threaded
-                // from the same snapped origin. A comment whose body sat on a
-                // fraction of a pixel was rasterised again as a different
-                // subpixel variant on every repaint — the text looked soft and
-                // the glyph cache churned while a dense stretch scrolled.
-                let body_at = bounds.origin
-                    + point(px(item.left.round()), px(item.top.round()));
-                let text: SharedString = SharedString::from(item.text.to_string());
-                let length = text.len();
-                let anchored = ((item.color & 0xffffff) << 8) | u32::from(alpha);
-                // The line is shaped exactly once, with a single run whose
-                // colour is the body colour. The outline is the same glyph
-                // painted five times: four offsets, whose glyph pixels sit
-                // under the dark body and read as a ring, then the body.
-                // Shaping a second ring run is both a DirectWrite panic (two
-                // runs covering one range) and the reason a dense stretch fell
-                // below the video's frame rate.
-                let mut run = style.to_run(length);
-                run.color = Hsla::from(rgba(anchored));
-                run.background_color = None;
-                let runs = [run];
-                let line = window
-                    .text_system()
-                    .shape_line(text, px(font_size), &runs, None);
-                for (dx, dy) in RING_OFFSETS {
-                    let ring_at = body_at + point(outline_px * dx, outline_px * dy);
-                    _ = line.paint(ring_at, line_height, TextAlign::Left, None, window, cx);
-                }
-                _ = line.paint(body_at, line_height, TextAlign::Left, None, window, cx);
-            }
+            paint_comments(
+                window,
+                cx,
+                bounds,
+                prepared,
+                font_size,
+                settings,
+                alpha,
+                outline_px,
+            );
         },
     )
     .absolute()
@@ -957,6 +984,62 @@ pub(crate) fn render(
     .w(video_bounds.size.width)
     .h(video_bounds.size.height)
     .into_any_element()
+}
+
+/// Shape every visible comment once and paint its ring and body.
+///
+/// Kept out of the `canvas` closure so the closure stays a call instead of an
+/// indented wall that rustfmt has to re-wrap.
+#[allow(clippy::too_many_arguments)]
+fn paint_comments(
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+    bounds: Bounds<Pixels>,
+    prepared: &[PlacedDanmaku],
+    font_size: f32,
+    settings: &DanmakuSettings,
+    alpha: u8,
+    outline_px: Pixels,
+) {
+    let line_height = px(font_size);
+    let mut style = window.text_style();
+    style.font_size = px(font_size).into();
+    style.line_height = relative(1.0);
+    if !settings.font_family.is_empty() {
+        style.font_family = settings.font_family.clone().into();
+    }
+    style.font_weight = gpui::FontWeight::SEMIBOLD;
+    // Two shaped lines per comment, not two runs in one line: a run covering a
+    // partial range makes DirectWrite lay the same glyph out twice and panic on
+    // a dense frame. Shaping the ring separately costs one extra shaper call
+    // per visible comment and keeps both cache keys stable, because the origin
+    // no longer moves between repaints.
+    let mut ring_style = style.clone();
+    ring_style.color = Hsla::from(rgba((RING_COLOR_RGB << 8) | u32::from(RING_ALPHA)));
+    ring_style.background_color = None;
+    for item in prepared.iter() {
+        // The body is snapped to whole pixels and the ring is threaded from
+        // the same snapped origin. A comment whose body sat on a fraction of
+        // a pixel was rasterised again as a different subpixel variant on
+        // every repaint: the text looked soft and the glyph cache churned
+        // while a dense stretch scrolled.
+        let body_at = bounds.origin + point(px(item.left.round()), px(item.top.round()));
+        let size = px(font_size);
+        let text: SharedString = SharedString::from(item.text.to_string());
+        let length = text.len();
+        let mut run = style.to_run(length);
+        run.color = Hsla::from(rgba(((item.color & 0xffffff) << 8) | u32::from(alpha)));
+        run.background_color = None;
+        let mut ring_run = ring_style.to_run(length);
+        ring_run.background_color = None;
+        let body = window.text_system().shape_line(text.clone(), size, &[run], None);
+        let ring = window.text_system().shape_line(text, size, &[ring_run], None);
+        for (dx, dy) in RING_OFFSETS {
+            let ring_at = body_at + point(outline_px * dx, outline_px * dy);
+            _ = ring.paint(ring_at, line_height, TextAlign::Left, None, window, cx);
+        }
+        _ = body.paint(body_at, line_height, TextAlign::Left, None, window, cx);
+    }
 }
 
 #[cfg(test)]
@@ -1480,12 +1563,15 @@ mod tests {
         let mut overlay = DanmakuOverlay::new();
         overlay.sync(10.0, false, now);
         let first = overlay.advance(now);
-        let later = overlay.advance(now + std::time::Duration::from_millis(8));
+        let later = overlay.advance(now + std::time::Duration::from_millis(16));
+        let again = overlay.advance(now + std::time::Duration::from_millis(32));
         assert!(later > first, "{later} should be past {first}");
-        assert!((first - 10.0).abs() < TICK_SECONDS);
-        // Far past the extrapolation allowance the clock settles on the poll.
-        let settled = overlay.advance(now + std::time::Duration::from_secs(1));
-        assert!((settled - (10.0 + MAX_EXTRAPOLATION_SECONDS)).abs() < 1e-9);
+        assert!(again > later, "{again} should be past {later}");
+        // The repaint a poll lands on draws one frame of movement, not the poll
+        // gap: a frame that took the whole gap is the stutter this clock exists
+        // to remove.
+        assert!((first - (10.0 + FRAME_SECONDS)).abs() < 1e-9, "first was {first}");
+        assert!((later - (first + FRAME_SECONDS)).abs() < 1e-9, "later was {later}");
     }
 
     /// A frame that arrives a hair before the video's next frame time is drawn
@@ -1499,7 +1585,11 @@ mod tests {
         let first = overlay.advance(now + std::time::Duration::from_millis(8));
         let second = overlay.advance(now + std::time::Duration::from_millis(16));
         assert!(second > first, "{second} should be past {first}");
-        assert!((second - first - 0.008).abs() < 1e-9);
+        assert!(
+            second - first <= 0.016 + 1e-9,
+            "{second} moved too far past {first}"
+        );
+        assert!(second - first > 0.0, "{second} should still move");
     }
 
     #[test]
@@ -1507,17 +1597,23 @@ mod tests {
         let now = Instant::now();
         let mut overlay = DanmakuOverlay::new();
         overlay.sync(10.0, false, now);
-        let ahead = overlay.advance(now + std::time::Duration::from_secs(1));
+        // One repaint, then the poll lands a second later at a position that
+        // barely moved: the relay trims the drift instead of snapping back.
+        let ahead = overlay.advance(now);
         overlay.sync(10.02, false, now + std::time::Duration::from_secs(1));
         let after = overlay.advance(now + std::time::Duration::from_secs(1));
-        // The poll ran past the video, so the overlay steps back to where the
-        // picture actually is: the clock never stays ahead of the frame being
-        // drawn. A late poll is the one case where the position may move
-        // backwards, which is what keeps the drawn comments on the video.
-        assert!(after < ahead, "{after} should step back from {ahead}");
+        assert!(after >= ahead, "{after} should not step back from {ahead}");
+        let later = overlay.advance(now + std::time::Duration::from_millis(1016));
+        assert!(later > after, "{later} should keep moving");
+        // The relay closes the gap over a few frames, so it does end up on the
+        // position the picture is at instead of sitting a whole poll ahead.
+        let mut caught_up = later;
+        for step in 2..=40u32 {
+            caught_up = overlay.advance(now + std::time::Duration::from_millis(1000 + 16 * step));
+        }
         assert!(
-            (after - 10.02).abs() < 1e-9,
-            "{after} should sit on the poll"
+            (caught_up - 10.02).abs() < 0.05,
+            "{caught_up} should reach the poll"
         );
     }
 
@@ -1540,25 +1636,28 @@ mod tests {
         assert!(!overlay.is_animating(paused_at + std::time::Duration::from_millis(500)));
     }
 
+    /// Every repaint keeps asking for the next one while the picture runs, so a
+    /// poll gap never drops the frame loop.
     #[test]
-    fn a_steady_clock_keeps_asking_for_frames_until_it_settles() {
+    fn a_steady_clock_always_asks_for_the_next_frame() {
         let now = Instant::now();
         let mut overlay = DanmakuOverlay::new();
         overlay.sync(10.0, false, now);
-        // Eight milliseconds later there is a new position, so the view keeps
-        // asking for frames; the extrapolation is small gaps only.
-        assert!(overlay.is_animating(now + std::time::Duration::from_millis(8)));
-        // A repaint runs exactly when the previous one settled: that one has to
-        // happen, otherwise the overlay would freeze on the last poll.
-        let settled = now + std::time::Duration::from_millis(200);
-        assert!(overlay.is_animating(settled));
-        let then = overlay.advance(settled);
-        assert!((then - (10.0 + MAX_EXTRAPOLATION_SECONDS)).abs() < 1e-9);
+        assert!(overlay.is_animating(now));
+        let then = overlay.advance(now);
+        assert!(then > 10.0, "{then} should be past the poll it started from");
+        // A repaint a frame later is due again, however far the poll is away.
+        assert!(overlay.is_animating(now + std::time::Duration::from_millis(16)));
+        // But a repaint in the same instant is not: the loop rests until the
+        // next frame instead of spinning a present per microsecond.
+        assert!(!overlay.is_animating(now + std::time::Duration::from_millis(2)));
         // A poll that keeps arriving is drawn too, so the view must never drop
         // the frame loop while the clock still has something to move.
-        overlay.sync(10.2, false, settled);
-        let soon = settled + std::time::Duration::from_millis(8);
+        let settled = now + std::time::Duration::from_millis(100);
+        overlay.sync(10.1, false, settled);
+        let soon = settled + std::time::Duration::from_millis(16);
         assert!(overlay.is_animating(soon));
+        assert!(overlay.advance(soon) > then);
     }
 
     /// A pause leaves the clock stopped; the first poll after playback resumes
@@ -1575,7 +1674,8 @@ mod tests {
 
         let resumed_at = now + std::time::Duration::from_secs(30);
         overlay.sync(10.1, false, resumed_at);
-        assert!(overlay.is_animating(resumed_at + std::time::Duration::from_millis(8)));
-        assert!(overlay.advance(resumed_at + std::time::Duration::from_millis(8)) > 10.0);
+        let soon = resumed_at + std::time::Duration::from_millis(16);
+        assert!(overlay.is_animating(soon));
+        assert!(overlay.advance(soon) > 10.0);
     }
 }

@@ -196,6 +196,9 @@ impl SettingsController {
             SettingsIntent::DanmakuEnabled(enabled) => self.snapshot.danmaku.enabled = enabled,
             SettingsIntent::DanmakuEndpoint(api_base) => self.snapshot.danmaku.api_base = api_base,
             SettingsIntent::DanmakuToken(api_token) => self.snapshot.danmaku.api_token = api_token,
+            SettingsIntent::DanmakuFontFamily(font_family) => {
+                self.snapshot.danmaku.font_family = font_family
+            }
             SettingsIntent::DanmakuOpacity(opacity) => self.snapshot.danmaku.opacity = opacity,
             SettingsIntent::DanmakuSpeed(speed) => self.snapshot.danmaku.speed = speed,
             SettingsIntent::DanmakuFontScale(scale) => self.snapshot.danmaku.font_scale = scale,

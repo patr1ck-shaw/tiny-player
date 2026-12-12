@@ -2,17 +2,17 @@
 use super::controls::{
     DANMAKU_AREA_DESCRIPTION, DANMAKU_AREA_LABEL, DANMAKU_ENABLED_DESCRIPTION,
     DANMAKU_ENABLED_LABEL, DANMAKU_ENDPOINT_DESCRIPTION, DANMAKU_ENDPOINT_LABEL,
-    DANMAKU_FONT_SCALE_DESCRIPTION, DANMAKU_FONT_SCALE_LABEL, DANMAKU_OPACITY_DESCRIPTION,
-    DANMAKU_OPACITY_LABEL, DANMAKU_SPEED_DESCRIPTION, DANMAKU_SPEED_LABEL,
-    DANMAKU_TOKEN_DESCRIPTION, DANMAKU_TOKEN_LABEL, PLAYBACK_DEBUG_LOG_DESCRIPTION,
-    PLAYBACK_DEBUG_LOG_LABEL, SUBTITLE_BACKGROUND_DESCRIPTION, SUBTITLE_BACKGROUND_LABEL,
-    SUBTITLE_OUTLINE_DESCRIPTION, SUBTITLE_OUTLINE_LABEL, SUBTITLE_SCALE_DESCRIPTION,
-    SUBTITLE_SCALE_LABEL, SUBTITLE_TEXT_COLOR_DESCRIPTION, SUBTITLE_TEXT_COLOR_LABEL,
-    USER_HARDWARE_DECODE_DESCRIPTION, app_language_selector, danmaku_area_selector,
-    danmaku_font_scale_selector, danmaku_opacity_selector, danmaku_speed_selector,
-    danmaku_text_control, danmaku_text_input, disk_cache_capacity_control,
-    disk_cache_capacity_input, hardware_decode_selector, playback_log_location,
-    settings_category_button, settings_sidebar, subtitle_background_selector,
+    DANMAKU_FONT_FAMILY_DESCRIPTION, DANMAKU_FONT_FAMILY_LABEL, DANMAKU_FONT_SCALE_DESCRIPTION,
+    DANMAKU_FONT_SCALE_LABEL, DANMAKU_OPACITY_DESCRIPTION, DANMAKU_OPACITY_LABEL,
+    DANMAKU_SPEED_DESCRIPTION, DANMAKU_SPEED_LABEL, DANMAKU_TOKEN_DESCRIPTION, DANMAKU_TOKEN_LABEL,
+    PLAYBACK_DEBUG_LOG_DESCRIPTION, PLAYBACK_DEBUG_LOG_LABEL, SUBTITLE_BACKGROUND_DESCRIPTION,
+    SUBTITLE_BACKGROUND_LABEL, SUBTITLE_OUTLINE_DESCRIPTION, SUBTITLE_OUTLINE_LABEL,
+    SUBTITLE_SCALE_DESCRIPTION, SUBTITLE_SCALE_LABEL, SUBTITLE_TEXT_COLOR_DESCRIPTION,
+    SUBTITLE_TEXT_COLOR_LABEL, USER_HARDWARE_DECODE_DESCRIPTION, app_language_selector,
+    danmaku_area_selector, danmaku_font_family_control, danmaku_font_scale_selector,
+    danmaku_opacity_selector, danmaku_speed_selector, danmaku_text_control, danmaku_text_input,
+    disk_cache_capacity_control, disk_cache_capacity_input, hardware_decode_selector,
+    playback_log_location, settings_category_button, settings_sidebar, subtitle_background_selector,
     subtitle_outline_selector, subtitle_scale_selector, subtitle_text_color_selector,
     track_language_selector,
 };
@@ -52,6 +52,7 @@ pub(crate) struct UserSettingsDialogState {
     dropdown: Entity<DropdownState>,
     disk_cache_gib: Entity<Editor>,
     danmaku_endpoint: Entity<Editor>,
+    danmaku_font: Entity<Editor>,
     danmaku_token: Entity<Editor>,
     scroll_handle: ScrollHandle,
 }
@@ -71,6 +72,13 @@ impl UserSettingsDialogState {
             &danmaku.api_base,
             256,
             |this, input, cx| this.dispatch(SettingsIntent::DanmakuEndpoint(input), cx),
+            cx,
+        );
+        let danmaku_font = danmaku_text_input(
+            "Microsoft YaHei UI",
+            &danmaku.font_family,
+            160,
+            |this, input, cx| this.dispatch(SettingsIntent::DanmakuFontFamily(input), cx),
             cx,
         );
         let danmaku_token = danmaku_text_input(
@@ -96,6 +104,7 @@ impl UserSettingsDialogState {
                 cx,
             ),
             danmaku_endpoint,
+            danmaku_font,
             danmaku_token,
             dropdown: cx.new(DropdownState::new),
             scroll_handle: ScrollHandle::new(),
@@ -476,6 +485,13 @@ impl UserSettingsDialogState {
                                     })
                                 },
                             ),
+                            cx,
+                        ))
+                        .child(setting_row(
+                            "user-setting-danmaku-font",
+                            DANMAKU_FONT_FAMILY_LABEL,
+                            DANMAKU_FONT_FAMILY_DESCRIPTION,
+                            danmaku_font_family_control(self.danmaku_font.clone(), 180.0, cx),
                             cx,
                         ))
                         .child(setting_row(

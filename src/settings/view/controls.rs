@@ -203,6 +203,9 @@ pub(crate) const DANMAKU_OPACITY_DESCRIPTION: &str = "调整弹幕文字的不�
 pub(crate) const DANMAKU_SPEED_LABEL: &str = "弹幕速度";
 pub(crate) const DANMAKU_SPEED_DESCRIPTION: &str =
     "控制滚动弹幕从右侧进入、移动到左侧消失所需的时间。";
+pub(crate) const DANMAKU_FONT_FAMILY_LABEL: &str = "弹幕字体";
+pub(crate) const DANMAKU_FONT_FAMILY_DESCRIPTION: &str =
+    "字体族名称，例如 Microsoft YaHei UI、Source Han Sans SC；留空回落默认字体。";
 pub(crate) const DANMAKU_FONT_SCALE_LABEL: &str = "弹幕字号";
 pub(crate) const DANMAKU_FONT_SCALE_DESCRIPTION: &str =
     "按比例缩放弹幕文字大小，同时受播放窗口高度限制。";
@@ -236,6 +239,14 @@ pub(crate) fn danmaku_speed_selector(
         selected,
         on_select,
     )
+}
+
+pub(crate) fn danmaku_font_family_control(
+    input: Entity<Editor>,
+    width: f32,
+    cx: &App,
+) -> impl IntoElement {
+    danmaku_text_control("danmaku-font-input", input, width, cx)
 }
 
 pub(crate) fn danmaku_font_scale_selector(

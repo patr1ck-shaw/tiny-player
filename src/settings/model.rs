@@ -152,6 +152,7 @@ pub(crate) enum SettingsIntent {
     DanmakuEnabled(bool),
     DanmakuEndpoint(String),
     DanmakuToken(String),
+    DanmakuFontFamily(String),
     DanmakuOpacity(DanmakuOpacity),
     DanmakuSpeed(DanmakuSpeed),
     DanmakuFontScale(DanmakuFontScale),
