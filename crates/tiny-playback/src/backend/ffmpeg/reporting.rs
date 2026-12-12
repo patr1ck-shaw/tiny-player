@@ -8,11 +8,17 @@ use crate::{
     render_host::PlaybackSessionId,
 };
 
+use super::clock::{max_optional_seconds, optional_buffered_value_changed};
+
 /// How often the presented position is reported even when it did not change.
 ///
 /// The stream is frame paced while the picture moves; this is only the heartbeat
 /// a consumer needs while a held picture keeps reporting the same position.
-pub(super) const POSITION_REPORT_INTERVAL: Duration = Duration::from_millis(250);
+///
+/// The combined buffer reports gate on the buffered value changing instead: the
+/// buffered timeline moves once per demuxed packet, so a heartbeat on top of it
+/// would only repeat the same value at the display's expense.
+pub(super) const POSITION_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Smallest position change that is worth a report of its own, in seconds.
 ///
@@ -31,9 +37,9 @@ impl PositionReporter {
     ///
     /// A frame that was presented is exactly the position the picture is at, so
     /// this reports at most once per frame and never less often than the
-    /// interval below: the interval is the floor, not the resolution. Gating on
-    /// it alone reported a quarter of the presented frames on a 60 fps title,
-    /// which left the consumers of this position guessing in between.
+    /// heartbeat: the heartbeat is the floor, not the resolution. Gating on it
+    /// alone reported a quarter of the presented frames on a 60 fps title, which
+    /// left the consumers of this position guessing in between.
     pub(super) fn report(
         &mut self,
         pts_nsecs: u64,
@@ -44,11 +50,11 @@ impl PositionReporter {
         let changed = !self
             .last_position
             .is_some_and(|last| (last - position).abs() < REPOSITION_EPSILON_SECONDS);
-        // Both a changed position and a due interval report, so the stream is
+        // Both a changed position and a due heartbeat report, so the stream is
         // frame paced while it moves and still ticks while the picture holds.
         let due = !self
             .last_report
-            .is_some_and(|last| last.elapsed() < POSITION_REPORT_INTERVAL);
+            .is_some_and(|last| last.elapsed() < POSITION_HEARTBEAT_INTERVAL);
         if !changed && !due {
             return;
         }
@@ -135,20 +141,10 @@ impl BufferedReporter {
         session_id: PlaybackSessionId,
         event_tx: &Sender<BackendEvent>,
     ) {
-        if self
-            .last_report
-            .is_some_and(|last| last.elapsed() < POSITION_REPORT_INTERVAL)
-        {
-            return;
-        }
-
-        let Some(buffered_until) = (if self.needs_audio {
-            self.video_buffered_until
-                .zip(self.audio_buffered_until)
-                .map(|(video, audio)| video.min(audio))
-        } else {
-            self.video_buffered_until
-        }) else {
+        // The value gate below already drops a repeat, so there is no heartbeat
+        // here: the buffered timeline moves once per demuxed packet, and a
+        // repeat would only cost the display a frame.
+        let Some(buffered_until) = self.buffered_until() else {
             return;
         };
         let buffered_until = self
