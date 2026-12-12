@@ -79,7 +79,7 @@ fn wait_for_frame_at(
         }
         assert!(
             Instant::now() < deadline,
-            "no video frame after seeking to {position_seconds} while paused: loaded={}, session={:?}, queue={:?}, cache={:?}",
+            "no frame for {position_seconds}..{window_end_seconds}: loaded={}, session={:?}, queue={:?}, cache={:?}",
             backend.loaded,
             backend.current_session_id,
             backend.video_output_queue.snapshot(),
