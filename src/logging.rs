@@ -62,7 +62,8 @@ pub(crate) fn panic_log_path() -> Option<PathBuf> {
     if let Some(value) = std::env::var_os(PANIC_LOG_ENV) {
         return log_file_path_from_value(value);
     }
-    directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().join("tiny-player/logs/panic.log"))
+    directories::BaseDirs::new()
+        .map(|dirs| dirs.data_local_dir().join("tiny-player/logs/panic.log"))
 }
 
 /// Leave a file behind when the process dies, so a user can report the crash
