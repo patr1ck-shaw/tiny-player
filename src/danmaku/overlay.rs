@@ -1047,7 +1047,8 @@ impl ClockPerf {
             "steady"
         };
         format!(
-            "points={} placed={} mean_ms={:.2} rms_ms={:.2} {jitter} clamped={} catch_up={} backwards={} seeks={}",
+            "points={} placed={} mean_ms={:.2} rms_ms={:.2} {jitter} clamped={} \
+             catch_up={} backwards={} seeks={}",
             self.sampled,
             self.placed,
             mean * 1000.0,
