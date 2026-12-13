@@ -23,6 +23,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
+      released: ${{ steps.tag.outputs.released }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -42,8 +43,8 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               output.write(f"version={version}\ntag=v{version}\n")
           PY
-      - name: Reject an existing release tag
-        if: github.ref == 'refs/heads/master'
+      - name: Check whether the version is already released
+        id: tag
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
@@ -51,8 +52,11 @@ jobs:
           git check-ref-format "refs/tags/$RELEASE_TAG"
           refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" --jq '.[].ref')
           if grep -Fxq "refs/tags/$RELEASE_TAG" <<< "$refs"; then
-            echo "::error::Tag $RELEASE_TAG already exists. Update Cargo.toml and Cargo.lock before releasing."
-            exit 1
+            # The tag names the commit its assets were built from and stays there.
+            echo "::notice::$RELEASE_TAG is already released; checking the sources without rebuilding."
+            echo "released=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "released=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Install Rust
         run: |
@@ -75,6 +79,7 @@ jobs:
 
   windows:
     name: Build Windows x86_64 portable package
+    if: needs.checks.outputs.released != 'true'
     needs: checks
     runs-on: windows-2022
     timeout-minutes: 120
@@ -142,7 +147,7 @@ jobs:
 
   release:
     name: Publish Windows release
-    if: github.ref == 'refs/heads/master'
+    if: github.ref == 'refs/heads/master' && needs.checks.outputs.released != 'true'
     needs: [checks, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
