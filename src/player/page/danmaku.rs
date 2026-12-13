@@ -23,6 +23,9 @@ impl PlaybackPage {
         if self.danmaku.is_loading() && self.danmaku_title == title {
             return;
         }
+        // A reload is about this title, so anything parked for another one (or
+        // for this one, about to be fetched again) is stale.
+        self.danmaku.discard_parked();
         let candidates = self.danmaku.matches().to_vec();
         let selected = self.danmaku.selected();
         self.clear_danmaku();
@@ -99,6 +102,9 @@ impl PlaybackPage {
         self.danmaku_title = query.clone();
         self.danmaku_request.invalidate();
         self.danmaku_effects.cancel();
+        // A new query describes a different match, so a parked track of the old
+        // one must not come back when the overlay is shown again.
+        self.danmaku.discard_parked();
         if query.is_empty() {
             self.danmaku.clear();
             cx.notify();
@@ -214,6 +220,8 @@ impl PlaybackPage {
         let api_token = settings.api_token.clone();
         self.danmaku_request.invalidate();
         self.danmaku_effects.cancel();
+        // Picking a row replaces whatever was parked for the previous pick.
+        self.danmaku.discard_parked();
         self.danmaku.begin_loading();
         self.danmaku
             .restore_matches(candidates.clone(), Some(episode_id));
@@ -267,21 +275,29 @@ impl PlaybackPage {
         settings: DanmakuSettings,
         cx: &mut Context<Self>,
     ) {
+        let previous = DanmakuSettings::get(cx);
         let changed = settings.store(cx);
         if changed {
+            // Comments belong to the service they came from: repointing the API
+            // base or token has to drop every cached answer.
+            if previous.api_base != settings.api_base || previous.api_token != settings.api_token {
+                crate::danmaku::client::Cache::clear();
+            }
             cx.emit(PlaybackEvent::DanmakuSettingsChanged {
                 settings: Box::new(settings.clone()),
             });
         }
         if !settings.player_visible || !settings.enabled {
-            self.drop_danmaku_track();
+            self.park_danmaku_track();
         } else if !self.danmaku.is_loading() && self.danmaku.track().is_none() {
-            // Showing the overlay again has to rebuild the track: hiding it
-            // dropped every comment, and the candidate list alone is not enough
-            // to paint anything.
-            match self.danmaku.first_candidate() {
-                Some(episode_id) => self.select_danmaku_match(episode_id, cx),
-                None => self.begin_danmaku_load(cx),
+            // Showing the overlay again paints the parked comments, which is
+            // the whole point of parking them: only a playback that never had
+            // any (or a pick that no longer applies) has to go fetch.
+            if !self.danmaku.restore_parked(None) {
+                match self.danmaku.first_candidate() {
+                    Some(episode_id) => self.select_danmaku_match(episode_id, cx),
+                    None => self.begin_danmaku_load(cx),
+                }
             }
         }
         cx.notify();
@@ -294,13 +310,13 @@ impl PlaybackPage {
         self.danmaku.clear();
     }
 
-    /// Hide/show or disable/enable: the track goes away, but the candidate list
-    /// stays so showing the overlay again does not need a new search.
-    pub(super) fn drop_danmaku_track(&mut self) {
-        let matches = self.danmaku.matches().to_vec();
-        let selected = self.danmaku.selected();
-        self.clear_danmaku();
-        self.danmaku.restore_matches(matches, selected);
+    /// Hide/show or disable/enable: the comments go off screen but stay in
+    /// memory, so showing the overlay again paints them immediately instead of
+    /// matching and fetching the very same title a second time.
+    pub(super) fn park_danmaku_track(&mut self) {
+        self.danmaku_request.invalidate();
+        self.danmaku_effects.cancel();
+        self.danmaku.park();
     }
 
     /// Font size in pixels the overlay paints with right now: derived from the

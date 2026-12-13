@@ -19,10 +19,172 @@ use serde_json::{Value, json};
 
 use super::model::{DanmakuComment, DanmakuMatch, DanmakuMode, DanmakuTrack};
 
+/// Read a whole response body: `read_to_end` is a method of the blocking
+/// `Read` implementation, not of the inherent API.
+use std::io::Read as _;
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// A comment download is much bigger than the match call, and a server that
+/// needs longer than this is one the user is better off retrying by hand than
+/// waiting on in silence.
+const BIG_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many recent answers to keep per kind. Small on purpose: this is a memory
+/// for going back and forth, not a cache that has to stay warm.
+const CACHE_CAPACITY: usize = 24;
+
+thread_local! {
+    /// Answers of the danmaku service, keyed by request, most recent last.
+    ///
+    /// Every call runs on a background executor thread, and `reqwest::blocking`
+    /// builds a client (and a runtime) per call, so a plain thread local is
+    /// enough and costs nothing to share. Keeping the last answers is what makes
+    /// a second look at the same title - switching back to an episode, showing
+    /// the overlay again, retrying a pick - instant instead of another round
+    /// trip.
+    static ANSWERS: std::cell::RefCell<Vec<(String, CacheEntry)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// The request that is still talking to the service.
+    ///
+    /// Clicking a row while its request is on the wire used to start a second
+    /// one and cancel the first; waiting for the answer that is already coming
+    /// is what makes a pick feel immediate.
+    static IN_FLIGHT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// One cached answer, cloned out so the borrow never crosses a blocking call.
+#[derive(Clone)]
+enum CacheEntry {
+    Matches(Vec<DanmakuMatch>),
+    Comments(Arc<Vec<DanmakuComment>>),
+}
+
+impl CacheEntry {
+    fn matches(&self) -> Option<Vec<DanmakuMatch>> {
+        match self {
+            Self::Matches(matches) => Some(matches.clone()),
+            Self::Comments(_) => None,
+        }
+    }
+
+    fn comments(&self) -> Option<Arc<Vec<DanmakuComment>>> {
+        match self {
+            Self::Comments(comments) => Some(comments.clone()),
+            Self::Matches(_) => None,
+        }
+    }
+}
+
+/// Answers of the danmaku service, kept per thread.
+///
+/// Every call runs on a background executor thread, and `reqwest::blocking`
+/// builds a client (and a runtime) per call, so a plain thread local is enough
+/// and costs nothing to share. Keeping the last answers is what makes a second
+/// look at the same title - switching back to an episode, showing the overlay
+/// again, retrying a pick - instant instead of another round trip.
+pub(crate) struct Cache;
+
+impl Cache {
+    fn get(key: &str) -> Option<CacheEntry> {
+        ANSWERS.with(|cache| {
+            cache
+                .borrow()
+                .iter()
+                .find(|(entry_key, _)| entry_key == key)
+                .map(|(_, entry)| entry.clone())
+        })
+    }
+
+    fn put(key: String, entry: CacheEntry) {
+        ANSWERS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.retain(|(entry_key, _)| entry_key != &key);
+            cache.push((key, entry));
+            if cache.len() > CACHE_CAPACITY {
+                let extra = cache.len() - CACHE_CAPACITY;
+                cache.drain(..extra);
+            }
+        });
+    }
+
+    /// Forget everything: the service settings changed under the cache.
+    pub(crate) fn clear() {
+        ANSWERS.with(|cache| cache.borrow_mut().clear());
+        IN_FLIGHT.with(|in_flight| *in_flight.borrow_mut() = None);
+    }
+
+    /// Wait for the request already on the wire for `key` instead of starting a
+    /// second one, then hand back its answer.
+    fn wait_for(key: &str) -> Result<Option<CacheEntry>> {
+        while IN_FLIGHT.with(|in_flight| in_flight.borrow().as_deref() == Some(key)) {
+            if let Some(hit) = Self::get(key) {
+                return Ok(Some(hit));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The request that was running may have just stored its answer.
+        Ok(Self::get(key))
+    }
+
+    fn start(key: &str) {
+        IN_FLIGHT.with(|in_flight| *in_flight.borrow_mut() = Some(key.to_string()));
+    }
+
+    fn finish(key: &str) {
+        IN_FLIGHT.with(|in_flight| {
+            let mut in_flight = in_flight.borrow_mut();
+            if in_flight.as_deref() == Some(key) {
+                *in_flight = None;
+            }
+        });
+    }
+}
+
+/// Read a response body and describe a failure by what actually went wrong.
+///
+/// `response.json()` reports a timeout, a reset connection and a truncated body
+/// as one decoding error, which is how a slow server turned into "弹幕内容响应不是
+/// 合法 JSON" all over the panel.
+fn read_json(mut response: reqwest::blocking::Response, what: &str) -> Result<Value> {
+    let status = response.status();
+    let mut body = Vec::new();
+    if let Err(error) = response.read_to_end(&mut body) {
+        // A body that stops arriving is reported as an I/O error; the only one
+        // worth naming is the clock running out.
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) {
+            bail!("{what}超时（{REQUEST_TIMEOUT:?} 内没有返回完整内容），请稍后重试");
+        }
+        return Err(anyhow!(error).context(format!("读取{what}失败")));
+    }
+    if !status.is_success() && body.is_empty() {
+        bail!("{what}返回 HTTP {status}");
+    }
+    serde_json::from_slice(&body).map_err(|error| {
+        anyhow!(
+            "{what}不是合法 JSON（HTTP {status}，{} 字节）：{error}",
+            body.len()
+        )
+    })
+}
+
+/// Describe a transport failure before it looks like a decoding one.
+fn send_failed(error: reqwest::Error, what: &str, url: &str) -> anyhow::Error {
+    if error.is_timeout() {
+        return anyhow!("{what}超时，{url} 在 {REQUEST_TIMEOUT:?} 内没有响应");
+    }
+    if error.is_connect() {
+        return anyhow!(error).context(format!(
+            "{what}失败：连不上 {url}，请检查弹幕服务地址是否可达"
+        ));
+    }
+    anyhow!(error).context(format!("{what}失败：{url}"))
+}
 
 /// One request, fully described: everything a background job needs is plain
 /// data, so the job never captures a client built on the UI thread.
+#[derive(Clone)]
 pub(crate) struct DanmakuRequest {
     api_base: String,
     api_token: String,
@@ -41,9 +203,12 @@ impl DanmakuRequest {
     /// and that runtime panics when it is created or dropped from a thread that
     /// already drives an async executor, so this must never happen on the UI
     /// thread.
-    fn run<T>(&self, f: impl FnOnce(&Client) -> Result<T>) -> Result<T> {
+    ///
+    /// `timeout` is per call: the match request is small, a comment download is
+    /// not.
+    fn run<T>(&self, timeout: Duration, f: impl FnOnce(&Client) -> Result<T>) -> Result<T> {
         let client = Client::builder()
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(timeout)
             .build()
             .context("无法创建弹幕 HTTP 客户端")?;
         f(&client)
@@ -58,30 +223,83 @@ impl DanmakuRequest {
         }
     }
 
+    /// Cache key of a request: the token and the title, so switching the
+    /// service in the settings never serves answers fetched from the old one.
+    fn key(&self, kind: &str, argument: impl std::fmt::Display) -> String {
+        format!("{kind}\u{1f}{argument}\u{1f}{}", self.api_token)
+    }
+
     /// Ask the service for every candidate of this title, best match first.
+    ///
+    /// Answers are cached, and a request for the same title that is already on
+    /// the wire is waited for instead of restarted: that is what makes a repeat
+    /// search - and a hide/show, or a retry - return at once.
     pub(crate) fn search(self, title: &str) -> Result<Vec<DanmakuMatch>> {
         let file_name = title.trim();
         if file_name.is_empty() {
             bail!("播放标题为空，无法匹配弹幕");
         }
-        let (matches, _) = self.run(|client| self.match_episodes(client, file_name))?;
-        if matches.is_empty() {
-            bail!("未匹配到弹幕剧集");
+        let key = self.key("match", file_name);
+        if let Some(cached) = Cache::get(&key).and_then(|entry| entry.matches()) {
+            return Ok(cached);
         }
-        Ok(matches)
+        if let Some(matches) = Cache::wait_for(&key)?.and_then(|entry| entry.matches()) {
+            return Ok(matches);
+        }
+        Cache::start(&key);
+        let result = self
+            .run(REQUEST_TIMEOUT, |client| {
+                self.match_episodes(client, file_name)
+            })
+            .map(|(matches, _)| matches);
+        if let Ok(matches) = &result {
+            Cache::put(key.clone(), CacheEntry::Matches(matches.clone()));
+        }
+        Cache::finish(&key);
+        match result {
+            Ok(matches) if matches.is_empty() => bail!("未匹配到弹幕剧集"),
+            other => other,
+        }
     }
 
     /// Pull the comments of one explicit candidate.
     pub(crate) fn comments_for(self, matched: DanmakuMatch) -> Result<DanmakuTrack> {
         let episode_id = matched.episode_id;
-        let comments = self.run(|client| self.comments(client, episode_id))?;
+        let comments = Arc::unwrap_or_clone(
+            self.comments_cached(episode_id)
+                .map_err(|error| error.context(format!("拉取弹幕内容失败：{}", matched.title)))?,
+        );
         Ok(DanmakuTrack::new(comments, Some(matched.title)).with_episode_id(Some(episode_id)))
+    }
+
+    /// The comments of one candidate, from the cache when it is there.
+    ///
+    /// `Arc` is what keeps the cache cheap to read: two thousand comments are
+    /// owned by the track and borrowed by every caller that asks again.
+    pub(crate) fn comments_cached(&self, episode_id: i64) -> Result<Arc<Vec<DanmakuComment>>> {
+        let key = self.key("comments", episode_id);
+        if let Some(cached) = Cache::get(&key).and_then(|entry| entry.comments()) {
+            return Ok(cached);
+        }
+        if let Some(comments) = Cache::wait_for(&key)?.and_then(|entry| entry.comments()) {
+            return Ok(comments);
+        }
+        Cache::start(&key);
+        let result = self.run(BIG_REQUEST_TIMEOUT, |client| {
+            self.comments(client, episode_id)
+        });
+        let answer = result.map(Arc::new);
+        if let Ok(comments) = &answer {
+            Cache::put(key.clone(), CacheEntry::Comments(comments.clone()));
+        }
+        Cache::finish(&key);
+        answer
     }
 
     /// One round trip: match the title, then fetch the best candidate.
     ///
-    /// Both calls share one client and one runtime, created and dropped inside
-    /// this function, so the job never touches a client built elsewhere.
+    /// Both halves go through the cache, so a title that was looked at before
+    /// comes back without touching the network at all.
     pub(crate) fn load_with_matches(
         self,
         title: &str,
@@ -90,17 +308,16 @@ impl DanmakuRequest {
         if file_name.is_empty() {
             bail!("播放标题为空，无法匹配弹幕");
         }
-        self.run(|client| {
-            let (matches, _) = self.match_episodes(client, file_name)?;
-            let first = matches
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow!("弹幕匹配结果为空"))?;
-            let comments = self.comments(client, first.episode_id)?;
-            let track = DanmakuTrack::new(comments, Some(first.title))
-                .with_episode_id(Some(first.episode_id));
-            Ok((track, matches))
-        })
+        let matches = self.clone().search(file_name)?;
+        // `search` already refuses an empty list, so the first entry exists.
+        let first = matches
+            .first()
+            .cloned()
+            .ok_or_else(|| anyhow!("弹幕匹配结果为空"))?;
+        let comments = Arc::unwrap_or_clone(self.comments_cached(first.episode_id)?);
+        let track =
+            DanmakuTrack::new(comments, Some(first.title)).with_episode_id(Some(first.episode_id));
+        Ok((track, matches))
     }
 
     fn match_episodes(
@@ -115,12 +332,12 @@ impl DanmakuRequest {
             .post(&url)
             .json(&body)
             .send()
-            .with_context(|| format!("请求弹幕匹配失败：{url}"))?;
+            .map_err(|error| send_failed(error, "弹幕匹配", &url))?;
         if !response.status().is_success() {
             tracing::warn!(target: "tiny_player::danmaku", %url, status = %response.status(), "matching danmaku failed");
             bail!("弹幕匹配返回 HTTP {}", response.status());
         }
-        let payload: Value = response.json().context("弹幕匹配响应不是合法 JSON")?;
+        let payload = read_json(response, "弹幕匹配响应")?;
 
         let matched = payload
             .get("isMatched")
@@ -150,12 +367,12 @@ impl DanmakuRequest {
         let response = client
             .get(&url)
             .send()
-            .with_context(|| format!("请求弹幕内容失败：{url}"))?;
+            .map_err(|error| send_failed(error, "请求弹幕内容", &url))?;
         if !response.status().is_success() {
             tracing::warn!(target: "tiny_player::danmaku", %url, status = %response.status(), "loading danmaku comments failed");
             bail!("弹幕内容返回 HTTP {}", response.status());
         }
-        let payload: Value = response.json().context("弹幕内容响应不是合法 JSON")?;
+        let payload = read_json(response, "弹幕内容响应")?;
         let raw = payload
             .get("comments")
             .and_then(Value::as_array)

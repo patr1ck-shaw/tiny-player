@@ -10,12 +10,24 @@ use super::danmaku_panel::{DANMAKU_PANEL_ID, DANMAKU_SEARCH_ID};
 use super::presentation::PlaybackOverlay;
 use super::test_support::playback_window;
 use super::*;
-use crate::danmaku::settings::{DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, FONT_SIZE_PRESETS};
+use crate::danmaku::settings::{DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, FONT_SIZE_STEP_PX};
 use crate::danmaku::{DanmakuMatch, DanmakuSettings, DanmakuState, DanmakuTrack, FONT_FAMILIES};
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 
 /// Three candidates, so a pick by index and a pick by id can be told apart.
 ///
+/// Comments the fetched track would carry, a second apart.
+fn comments() -> Vec<crate::danmaku::model::DanmakuComment> {
+    (45..48)
+        .map(|second| crate::danmaku::model::DanmakuComment {
+            time_seconds: f64::from(second),
+            text: format!("row {second}").into(),
+            color: 0x00ff_ffff,
+            mode: crate::danmaku::model::DanmakuMode::Scroll,
+        })
+        .collect()
+}
+
 /// The middle one comes from a second upstream site: that is what a real
 /// `danmu_api` returns when the same episode exists on more than one service.
 fn candidates() -> Vec<DanmakuMatch> {
@@ -253,31 +265,46 @@ fn picking_a_row_selects_that_candidate(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn hiding_keeps_the_candidates_and_showing_reloads_the_pick(cx: &mut TestAppContext) {
+fn hiding_parks_the_comments_and_showing_them_again_does_not_reload(cx: &mut TestAppContext) {
     let (page, cx) = playback_window(cx);
     load_candidates(&page, Some(12), cx);
+    cx.update(|_, cx| {
+        page.update(cx, |page, _| {
+            // Stands in for the fetched track: a row only carries candidates,
+            // so the comments have to be delivered the way a request would.
+            page.danmaku.loaded_selection(
+                candidates(),
+                12,
+                DanmakuTrack::new(comments(), Some("A - 2".into())).with_episode_id(Some(12)),
+            );
+        });
+    });
     open_panel(&page, cx);
 
-    // Hide: the track goes away, the candidate list stays so showing the
-    // overlay again needs no new search.
+    // Hide: the comments leave the screen but are kept, together with the
+    // candidate list and the pick, so showing the overlay is a repaint.
     cx.update(|_, cx| {
-        page.update(cx, |page, _| page.drop_danmaku_track());
+        page.update(cx, |page, _| page.park_danmaku_track());
     });
     page.read_with(cx, |page, _| {
-        assert!(page.danmaku.track().is_none(), "the track is dropped");
-        assert_eq!(page.danmaku.matches().len(), 3, "candidates survive");
-        assert_eq!(page.danmaku.selected(), Some(12), "the pick survives");
+        assert!(page.danmaku.track().is_none(), "the track is off screen");
+        assert!(page.danmaku.has_parked(), "the comments are parked");
+        assert!(!page.danmaku.is_loading());
     });
 
-    // Show: re-attach the same candidate rather than the first one, so a
-    // switched episode stays switched.
+    // Show: the parked comments come straight back, still on the picked
+    // episode, and no request is started for a title that was already loaded.
     apply(&page, overlay_shown(), cx);
     page.read_with(cx, |page, _| {
         assert!(
-            page.danmaku.is_loading(),
-            "showing the overlay rebuilds the track instead of leaving it empty"
+            page.danmaku.track().is_some(),
+            "showing the overlay paints the parked comments instead of re-matching"
         );
-        assert_eq!(page.danmaku.selected(), Some(12));
+        assert!(
+            !page.danmaku.is_loading(),
+            "nothing is fetched when the comments are still in memory"
+        );
+        assert_eq!(page.danmaku.selected(), Some(12), "the pick survives");
     });
 }
 
@@ -316,8 +343,20 @@ fn hiding_the_overlay_clears_what_is_on_screen(cx: &mut TestAppContext) {
     apply(&page, overlay_hidden(), cx);
     page.read_with(cx, |page, _| {
         assert!(page.danmaku.track().is_none(), "nothing is drawn");
-        assert_eq!(page.danmaku.matches().len(), 3, "the list is kept");
-        assert_eq!(page.danmaku.selected(), Some(12), "the pick is kept");
+        // Hiding is a display choice: a list that was never picked from is
+        // parked with the comments, so showing the overlay again lists it again
+        // without a new search.
+        assert!(!page.danmaku.is_loading(), "nothing is fetched");
+        assert!(
+            page.danmaku.has_parked(),
+            "the list is set aside, not thrown away"
+        );
+    });
+
+    apply(&page, overlay_shown(), cx);
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.danmaku.matches().len(), 3, "the list is back");
+        assert!(!page.danmaku.is_loading(), "and nothing is fetched");
     });
 }
 
@@ -424,7 +463,7 @@ fn the_font_row_picks_a_family_without_typing(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_font_size_stepper_cycles_the_presets(cx: &mut TestAppContext) {
+fn the_font_size_stepper_moves_two_pixels_per_press(cx: &mut TestAppContext) {
     let (page, cx) = playback_window(cx);
     apply(&page, overlay_shown(), cx);
     open_panel(&page, cx);
@@ -432,20 +471,23 @@ fn the_font_size_stepper_cycles_the_presets(cx: &mut TestAppContext) {
         (page.read_with(cx, |_, cx| DanmakuSettings::get(cx).font_size_px) - DEFAULT_FONT_SIZE_PX)
             .abs()
             < f32::EPSILON,
-        "the panel starts on the default preset"
+        "the panel starts on the default size"
     );
     click(&page, "playback-danmaku-size-up", cx);
     assert!(
-        (page.read_with(cx, |_, cx| DanmakuSettings::get(cx).font_size_px) - FONT_SIZE_PRESETS[2])
+        (page.read_with(cx, |_, cx| DanmakuSettings::get(cx).font_size_px)
+            - (DEFAULT_FONT_SIZE_PX + FONT_SIZE_STEP_PX))
             .abs()
-            < f32::EPSILON,
-        "one step up from the default preset lands on the largest one"
+            < 1.0e-6,
+        "one press is one 2 px step, not a jump to the next preset"
     );
-    click(&page, "playback-danmaku-size-up", cx);
+    click(&page, "playback-danmaku-size-down", cx);
+    click(&page, "playback-danmaku-size-down", cx);
     assert!(
-        (page.read_with(cx, |_, cx| DanmakuSettings::get(cx).font_size_px) - FONT_SIZE_PRESETS[0])
+        (page.read_with(cx, |_, cx| DanmakuSettings::get(cx).font_size_px)
+            - (DEFAULT_FONT_SIZE_PX - FONT_SIZE_STEP_PX))
             .abs()
-            < f32::EPSILON,
-        "the presets wrap instead of stopping at the top"
+            < 1.0e-6,
+        "two presses down land two steps below the default"
     );
 }

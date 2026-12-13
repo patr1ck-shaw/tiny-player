@@ -268,39 +268,25 @@ impl DanmakuSettings {
         self
     }
 
-    /// Step the pixel-based size used by the in-player panel through the
-    /// presets, wrapping around the ends so two buttons cover the whole range.
-    /// A size that is not a preset (typed in the settings window, or left over
-    /// from an older build) snaps one step in the pressed direction.
+    /// Step the pixel size used by the in-player panel by [`FONT_SIZE_STEP_PX`]
+    /// and stop at the ends.
+    ///
+    /// A fixed step rather than presets: text over video is judged by eye, and a
+    /// preset ladder either jumps too far in one press or is too coarse to land
+    /// on the size that reads best for a given video height. A stored size that
+    /// is not on the grid (typed in the settings window, or left over from an
+    /// older build) moves to the next grid value in the pressed direction.
     pub(crate) fn stepping_font_size(mut self, up: bool) -> Self {
-        let presets = FONT_SIZE_PRESETS;
-        let found = presets
-            .iter()
-            .position(|preset| (*preset - self.font_size_px).abs() < f32::EPSILON);
-        self.font_size_px = match found {
-            Some(index) if up => presets[(index + 1) % presets.len()],
-            Some(index) => presets[(index + presets.len() - 1) % presets.len()],
-            // Below the presets both directions can only go up, so a value under
-            // the smallest preset lands on it rather than jumping to the largest.
-            None if self.font_size_px < presets[0] => presets[0],
-            None if up => presets
-                .iter()
-                .copied()
-                .find(|preset| *preset > self.font_size_px)
-                .unwrap_or(presets[0]),
-            None => presets
-                .iter()
-                .rev()
-                .copied()
-                .find(|preset| *preset < self.font_size_px)
-                .unwrap_or(presets[presets.len() - 1]),
+        let step = f64::from(FONT_SIZE_STEP_PX);
+        let current = f64::from(self.font_size_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX));
+        let grid = if up {
+            ((current / step).floor() + 1.0) * step
+        } else {
+            ((current / step).ceil() - 1.0) * step
         };
-        self.font_size_px = self.font_size_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX);
-        self.font_scale = presets
-            .iter()
-            .position(|preset| (*preset - self.font_size_px).abs() < f32::EPSILON)
-            .map(|index| DanmakuFontScale::ALL[index])
-            .unwrap_or(self.font_scale);
+        let snapped = grid.clamp(f64::from(MIN_FONT_SIZE_PX), f64::from(MAX_FONT_SIZE_PX));
+        self.font_size_px = snapped as f32;
+        self.font_scale = DanmakuFontScale::Normal;
         self
     }
 
@@ -409,8 +395,10 @@ pub(crate) const MIN_MAX_LANES: usize = 1;
 pub(crate) const MAX_MAX_LANES: usize = 24;
 pub(crate) const DEFAULT_MAX_LANES: usize = 24;
 
-/// Pixel sizes the in-player panel can switch between.
-pub(crate) const FONT_SIZE_PRESETS: [f32; 3] = [18.0, 22.0, 26.0];
+/// Pixel sizes the in-player panel can switch between: a fixed 2 px step from
+/// the minimum to the maximum, which is fine enough to land on the size that
+/// reads best over the video without a preset ladder in between.
+pub(crate) const FONT_SIZE_STEP_PX: f32 = 2.0;
 pub(crate) const MIN_FONT_SIZE_PX: f32 = 12.0;
 pub(crate) const MAX_FONT_SIZE_PX: f32 = 48.0;
 pub(crate) const DEFAULT_FONT_SIZE_PX: f32 = 22.0;
@@ -665,53 +653,64 @@ mod tests {
     }
 
     #[test]
-    fn font_size_steps_cycle_through_the_presets() {
+    fn font_size_steps_by_two_pixels_and_stops_at_the_ends() {
         let settings = DanmakuSettings::default();
-        assert!(settings.clone().stepping_font_size(true).font_size_px > settings.font_size_px);
-        assert!(settings.clone().stepping_font_size(false).font_size_px < settings.font_size_px);
-        // The panel offers a preset list, so the ends wrap instead of stopping:
-        // every preset stays reachable from two buttons.
+        let bigger = settings.clone().stepping_font_size(true);
+        assert!((bigger.font_size_px - (settings.font_size_px + FONT_SIZE_STEP_PX)).abs() < 1.0e-6);
+        let smaller = settings.clone().stepping_font_size(false);
+        assert!(
+            (smaller.font_size_px - (settings.font_size_px - FONT_SIZE_STEP_PX)).abs() < 1.0e-6
+        );
+        // The ends stop instead of wrapping: 2 px steps over the whole range
+        // would otherwise jump from the largest size back to the smallest.
         let top = DanmakuSettings {
-            font_size_px: FONT_SIZE_PRESETS[FONT_SIZE_PRESETS.len() - 1],
+            font_size_px: MAX_FONT_SIZE_PX,
             ..DanmakuSettings::default()
         }
         .stepping_font_size(true);
-        assert!((top.font_size_px - FONT_SIZE_PRESETS[0]).abs() < f32::EPSILON);
+        assert!((top.font_size_px - MAX_FONT_SIZE_PX).abs() < f32::EPSILON);
         let bottom = DanmakuSettings {
-            font_size_px: FONT_SIZE_PRESETS[0],
+            font_size_px: MIN_FONT_SIZE_PX,
             ..DanmakuSettings::default()
         }
         .stepping_font_size(false);
+        assert!((bottom.font_size_px - MIN_FONT_SIZE_PX).abs() < f32::EPSILON);
+        // Three presses from the default land three steps away, which is what
+        // makes the size fine-grained enough to tune by eye.
+        let mut three_up = settings.clone();
+        for _ in 0..3 {
+            three_up = three_up.stepping_font_size(true);
+        }
         assert!(
-            (bottom.font_size_px - FONT_SIZE_PRESETS[FONT_SIZE_PRESETS.len() - 1]).abs()
-                < f32::EPSILON
+            (three_up.font_size_px - (settings.font_size_px + 3.0 * FONT_SIZE_STEP_PX)).abs()
+                < 1.0e-6
         );
     }
 
     #[test]
-    fn a_size_between_presets_snaps_in_the_pressed_direction() {
+    fn an_off_grid_size_snaps_in_the_pressed_direction() {
         let between = DanmakuSettings {
-            font_size_px: 20.0,
+            font_size_px: 21.0,
             ..DanmakuSettings::default()
         };
         assert!(
             (between.clone().stepping_font_size(true).font_size_px - 22.0).abs() < f32::EPSILON
         );
         assert!(
-            (between.clone().stepping_font_size(false).font_size_px - 18.0).abs() < f32::EPSILON
+            (between.clone().stepping_font_size(false).font_size_px - 20.0).abs() < f32::EPSILON
         );
         let huge = DanmakuSettings {
             font_size_px: 100.0,
             ..DanmakuSettings::default()
         }
         .stepping_font_size(true);
-        assert!((huge.font_size_px - FONT_SIZE_PRESETS[0]).abs() < f32::EPSILON);
+        assert!((huge.font_size_px - MAX_FONT_SIZE_PX).abs() < f32::EPSILON);
         let tiny = DanmakuSettings {
             font_size_px: 1.0,
             ..DanmakuSettings::default()
         }
         .stepping_font_size(false);
-        assert!((tiny.font_size_px - FONT_SIZE_PRESETS[0]).abs() < f32::EPSILON);
+        assert!((tiny.font_size_px - MIN_FONT_SIZE_PX).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -753,10 +752,9 @@ mod tests {
             font_size_px: MIN_FONT_SIZE_PX,
             ..DanmakuSettings::default()
         };
-        // Below every preset the down step already sits at the floor, so it
-        // wraps to the smallest preset rather than staying put.
+        // At the floor the down step stops instead of wrapping to the ceiling.
         assert!(
-            (minimum.stepping_font_size(false).font_size_px - FONT_SIZE_PRESETS[0]).abs()
+            (minimum.stepping_font_size(false).font_size_px - MIN_FONT_SIZE_PX).abs()
                 < f32::EPSILON
         );
         let huge = DanmakuSettings {

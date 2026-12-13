@@ -61,6 +61,25 @@ pub(crate) struct DanmakuState {
     /// stutter. A repaint only borrows the page immutably, so the plan is filled
     /// through a cell.
     plan: std::cell::RefCell<overlay::DanmakuPlan>,
+    /// Candidate list and pick that were on screen when the overlay was hidden.
+    /// Hiding is a display choice, not a reason to fetch the same comments
+    /// again, so showing it back restores this instead of re-matching.
+    parked: Option<ParkedDanmaku>,
+}
+
+/// What the overlay was showing when it was hidden, kept so showing it again
+/// does not need a network round trip.
+#[derive(Clone, Debug)]
+struct ParkedDanmaku {
+    /// Episode id the hidden comments belonged to, so a pick for a different
+    /// playback is never reused.
+    episode_id: Option<i64>,
+    /// The comments themselves, when the overlay had already painted some:
+    /// `None` while a load was still in flight, so showing the overlay back
+    /// restores the candidate list and waits for the answer.
+    track: Option<DanmakuTrack>,
+    matches: Vec<DanmakuMatch>,
+    selected: Option<i64>,
 }
 
 impl DanmakuState {
@@ -109,6 +128,85 @@ impl DanmakuState {
         self.selected
     }
 
+    /// Take the current track and candidate list off screen, remembering them
+    /// so [`DanmakuState::restore_parked`] can put them back. Nothing is
+    /// fetched: a hidden overlay keeps the comments it already has.
+    ///
+    /// A load in flight is not a reason to forget the list it is refreshing:
+    /// those candidates stay listed and are simply painted once the answer
+    /// arrives, which is what a quick hide/show does during matching.
+    pub(crate) fn park(&mut self) {
+        let Some(track) = self.track.take() else {
+            // No track to keep: the candidate list alone is still worth
+            // parking, so showing the overlay back does not repeat the search.
+            let matches = std::mem::take(&mut self.matches);
+            let selected = self.selected.take();
+            self.plan.borrow_mut().clear();
+            self.error = None;
+            self.hint = None;
+            self.loading = false;
+            if !matches.is_empty() {
+                self.parked = Some(ParkedDanmaku {
+                    episode_id: selected,
+                    track: None,
+                    matches,
+                    selected,
+                });
+            } else {
+                // A failure with nothing to show is the one thing that has to
+                // stay on screen while the overlay is hidden.
+                self.parked = None;
+            }
+            return;
+        };
+        self.parked = Some(ParkedDanmaku {
+            episode_id: track.episode_id().or(self.selected),
+            track: Some(track),
+            matches: std::mem::take(&mut self.matches),
+            selected: self.selected,
+        });
+        self.plan.borrow_mut().clear();
+        self.error = None;
+        self.hint = None;
+        self.loading = false;
+        self.selected = None;
+    }
+
+    /// Put a parked track back on screen, returning whether there was one.
+    ///
+    /// `episode_id` is the episode the current playback is about, when known:
+    /// parked comments of another playback are dropped instead of painted over
+    /// the wrong video. A parked candidate list comes back on its own, so a
+    /// hide/show during matching does not repeat the request.
+    pub(crate) fn restore_parked(&mut self, episode_id: Option<i64>) -> bool {
+        let Some(parked) = self.parked.take() else {
+            return false;
+        };
+        if episode_id.is_some() && parked.episode_id.is_some() && parked.episode_id != episode_id {
+            return false;
+        }
+        self.track = parked.track;
+        self.matches = parked.matches;
+        self.selected = parked.selected;
+        self.plan.borrow_mut().clear();
+        self.error = None;
+        self.hint = None;
+        self.loading = false;
+        self.track.is_some() || !self.matches.is_empty()
+    }
+
+    /// Whether a track is parked behind a hidden overlay.
+    #[cfg(test)]
+    pub(crate) fn has_parked(&self) -> bool {
+        self.parked.is_some()
+    }
+
+    /// Forget the parked track: a new title, a new pick or a new search makes
+    /// it stale.
+    pub(crate) fn discard_parked(&mut self) {
+        self.parked = None;
+    }
+
     pub(crate) fn clear(&mut self) {
         self.track = None;
         // The plan describes the comments that were just swapped out.
@@ -118,6 +216,7 @@ impl DanmakuState {
         self.loading = false;
         self.matches.clear();
         self.selected = None;
+        self.parked = None;
     }
 
     pub(crate) fn begin_loading(&mut self) {
