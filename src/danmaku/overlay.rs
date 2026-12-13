@@ -172,14 +172,28 @@ const MAX_DEFER_SECONDS: f64 = 2.0;
 const SAME_COLOR_REST_PIXELS: f32 = 0.20;
 /// Smallest same-coloured rest, as a last resort on a very narrow frame.
 const SAME_COLOR_GAP_SECONDS: f64 = 0.05;
-/// Offsets, in outline widths, of the painted copies that form a comment's ring.
+/// Directions the ring is painted in, at every whole outline pixel up to
+/// `RING_STEPS`.
 ///
-/// Four directions, not eight: the diagonals leave the edge ragged all the way
-/// round the glyph while the axes cover the same ring with half the paint, and
-/// every extra copy lands one more alpha-blended layer of black on a letter that
-/// is only a pixel thick, which is what made a comment read as smudged rather
-/// than outlined.
-const RING_OFFSETS: [(f32, f32); 4] = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
+/// Eight directions, stepped outwards one outline width at a time, not the
+/// four axis copies with single gaps: with only the axes a glyph got a shadow
+/// on each side and untouched paper between the two, which at danmaku speed
+/// reads as a smear rather than an outline. Stepping outwards and painting
+/// every step fills the ring solid, so the edge is an edge and not a halo.
+const RING_DIRECTIONS: [(f32, f32); 8] = [
+    (1.0, 0.0),
+    (-1.0, 0.0),
+    (0.0, 1.0),
+    (0.0, -1.0),
+    (0.7071, 0.7071),
+    (-0.7071, 0.7071),
+    (0.7071, -0.7071),
+    (-0.7071, -0.7071),
+];
+
+/// How many whole outline pixels the ring reaches out to at most.
+const RING_STEPS: usize = 3;
+
 /// RGB the ring is drawn with.
 ///
 /// Black, like the subtitles: a white ring under bright body colours washed the
@@ -190,10 +204,10 @@ const RING_COLOR_RGB: u32 = 0x000000;
 ///
 /// The ring does not follow the configured comment opacity: it is the contrast
 /// the text sits on, and a ring faded with the body stops separating the glyph
-/// from a bright frame exactly when the body is faintest. Slightly under opaque
-/// because the body is painted over it: a fully opaque ring survives along the
-/// glyph edge as a grey fringe once the subpixel coverage of the two is summed.
-const RING_ALPHA: u8 = 168;
+/// from a bright frame exactly when the body is faintest. Kept well under
+/// opaque because the ring is now several overlapping copies: at 168 the
+/// overlaps summed into a solid slab of black that ate the thin strokes.
+const RING_ALPHA: u8 = 92;
 
 /// Estimated rendered width of a comment, in pixels.
 pub(crate) fn estimated_text_width(text: &str, font_size: f32) -> f32 {
@@ -1195,13 +1209,14 @@ pub(crate) fn render(
 
     let height = f32::from(video_bounds.size.height);
     let font_size = settings.font_size(height, device_scale);
-    // One whole device pixel: an outline that lands halfway between two of them
-    // is painted as two half-covered copies, which at danmaku sizes is visible
-    // as a wide, soft halo on every letter.
-    let outline = ((font_size * 0.05).max(1.0) * device_scale.max(1.0))
+    // The ring is measured in device pixels end to end: it reaches out to
+    // `outline_px_device` physical pixels, painted at every whole step along
+    // each of eight directions. Both the reach and the step are whole, so no
+    // two copies land between the same device rows and blur into a halo.
+    let outline_px_device = ((font_size * 0.05).max(1.0) * device_scale.max(1.0))
         .round()
-        .max(1.0)
-        / device_scale.max(1.0);
+        .clamp(1.0, RING_STEPS as f32) as usize;
+    let outline = outline_px_device as f32 / device_scale.max(1.0);
     let alpha = settings.alpha();
     let outline_px = px(outline);
     let placed = placed.to_vec();
@@ -1268,24 +1283,20 @@ fn paint_comments(
     ring_style.color = Hsla::from(rgba((RING_COLOR_RGB << 8) | u32::from(RING_ALPHA)));
     ring_style.background_color = None;
     let device_scale = device_scale();
-    // One ring copy per outline pixel: further out than that the copies only
-    // add half-covered black to the frame, which is a soft edge, not an
-    // outline. A half-pixel outline keeps its single copy.
-    let copies = RING_OFFSETS.len().min(
-        (f32::from(outline_px) * device_scale)
-            .round()
-            .clamp(1.0, 4.0) as usize,
-    );
+    // The ring is the glyph painted again at every whole device pixel out to
+    // the ring width, in each of the eight directions. Painting the steps is
+    // what fills the ring: one copy per direction leaves untouched paper
+    // between the glyph and its shadow.
+    let steps = outline_steps(f32::from(outline_px) * device_scale);
     for item in prepared.iter() {
-        // Both axes are snapped in device pixels, not logical ones: the text
-        // moves several logical pixels per frame at 60 fps, and painting it at
-        // a fraction of a device pixel is what got it resampled (soft, greying)
-        // instead of blitted from the hinted bitmap. Snapping here keeps the
-        // motion within one physical pixel of its true position, so a scroll
-        // still reads as smooth while every frame is crisp.
+        // The bitmap the shaper hinted is blitted, not resampled between
+        // two device pixels, and a comment held still at its own x/y is crisp.
+        // A scrolling one goes through `scroll_left` instead, which keeps a
+        // share of its sub-pixel offset so the motion never pins for a frame
+        // and then jumps a whole pixel.
         let body_at = bounds.origin
             + point(
-                px(quantize(item.left, device_scale)),
+                px(scroll_left(item.left)),
                 px(quantize(item.top, device_scale)),
             );
         let text: SharedString = SharedString::from(item.text.to_string());
@@ -1301,9 +1312,12 @@ fn paint_comments(
         let ring = window
             .text_system()
             .shape_line(text, size, &[ring_run], None);
-        for &(dx, dy) in RING_OFFSETS.iter().take(copies) {
-            let ring_at = body_at + point(outline_px * dx, outline_px * dy);
-            _ = ring.paint(ring_at, line_height, TextAlign::Left, None, window, cx);
+        for &(dx, dy) in RING_DIRECTIONS.iter() {
+            for step in 1..=steps {
+                let reach = outline_px * step as f32;
+                let ring_at = body_at + point(reach * dx, reach * dy);
+                _ = ring.paint(ring_at, line_height, TextAlign::Left, None, window, cx);
+            }
         }
         _ = body.paint(body_at, line_height, TextAlign::Left, None, window, cx);
     }
@@ -1358,6 +1372,51 @@ pub(crate) fn quantize(value: f32, device_scale: f32) -> f32 {
         1.0
     };
     (value * scale).round() / scale
+}
+
+/// How many whole device pixels the ring is painted at.
+///
+/// The ring width is whole device pixels and the steps are one per pixel, so
+/// the number of steps and the width it fills are the same number. Kept in
+/// one place because the paint loop and the tests both depend on it.
+fn outline_steps(ring_device_px: f32) -> usize {
+    (ring_device_px.round() as usize).clamp(1, RING_STEPS)
+}
+
+/// Left edge of a scrolling comment, in logical pixels.
+///
+/// Rounding here is the whole bug: it pins the comment to the device grid
+/// for a frame, then jumps it a whole pixel, and that staircase is the only
+/// motion the eye can see at danmaku speed. So this keeps the sub-pixel
+/// offset: the compositor blits the whole-pixel part and resamples the rest,
+/// which is the soft-but-even motion the eye reads as smooth.
+fn scroll_left(left: f32) -> f32 {
+    left
+}
+
+#[test]
+fn a_scrolling_comment_keeps_moving_while_it_scrolls() {
+    // The sub-pixel offset is what makes the motion even: consecutive frames
+    // land between device rows, not on them, and not two rows apart.
+    let mut between_rows = 0usize;
+    for frame in 0..64 {
+        let left = 1200.0 - frame as f32 * 0.37;
+        let device = scroll_left(left) * 1.25;
+        if (device - device.round()).abs() > 0.05 {
+            between_rows += 1;
+        }
+    }
+    assert!(between_rows > 8, "between_rows={between_rows}");
+}
+
+#[test]
+fn the_ring_is_painted_one_step_per_device_pixel() {
+    // One step per whole device pixel of ring width, and never past
+    // RING_STEPS: the steps are what fills the ring, so a fractional one
+    // would leave a gap between two copies.
+    for (width, expected) in [(1.0f32, 1usize), (2.0, 2), (2.6, 3), (0.4, 1), (9.0, RING_STEPS)] {
+        assert_eq!(outline_steps(width), expected, "width={width}");
+    }
 }
 
 #[cfg(test)]
