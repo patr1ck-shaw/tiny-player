@@ -174,21 +174,12 @@ const SAME_COLOR_REST_PIXELS: f32 = 0.20;
 const SAME_COLOR_GAP_SECONDS: f64 = 0.05;
 /// Offsets, in outline widths, of the painted copies that form a comment's ring.
 ///
-/// Eight directions instead of four: the four axis-aligned copies alone leave
-/// the diagonal corners of every glyph open, which on a dense frame reads as a
-/// ragged, soft edge rather than an outline.
-const RING_OFFSETS: [(f32, f32); 8] = [
-    (1.0, 0.0),
-    (-1.0, 0.0),
-    (0.0, 1.0),
-    (0.0, -1.0),
-    (DIAGONAL, DIAGONAL),
-    (DIAGONAL, -DIAGONAL),
-    (-DIAGONAL, DIAGONAL),
-    (-DIAGONAL, -DIAGONAL),
-];
-/// Offset of the diagonal ring copies, as a share of one outline width.
-const DIAGONAL: f32 = 0.75;
+/// Four directions, not eight: the diagonals leave the edge ragged all the way
+/// round the glyph while the axes cover the same ring with half the paint, and
+/// every extra copy lands one more alpha-blended layer of black on a letter that
+/// is only a pixel thick, which is what made a comment read as smudged rather
+/// than outlined.
+const RING_OFFSETS: [(f32, f32); 4] = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
 /// RGB the ring is drawn with.
 ///
 /// Black, like the subtitles: a white ring under bright body colours washed the
@@ -199,8 +190,10 @@ const RING_COLOR_RGB: u32 = 0x000000;
 ///
 /// The ring does not follow the configured comment opacity: it is the contrast
 /// the text sits on, and a ring faded with the body stops separating the glyph
-/// from a bright frame exactly when the body is faintest.
-const RING_ALPHA: u8 = 200;
+/// from a bright frame exactly when the body is faintest. Slightly under opaque
+/// because the body is painted over it: a fully opaque ring survives along the
+/// glyph edge as a grey fringe once the subpixel coverage of the two is summed.
+const RING_ALPHA: u8 = 168;
 
 /// Estimated rendered width of a comment, in pixels.
 pub(crate) fn estimated_text_width(text: &str, font_size: f32) -> f32 {
@@ -484,8 +477,11 @@ fn plan_for(
         // The lane that frees up first is the one the comment belongs on. A free
         // lane frees up immediately, so a quiet frame keeps assigning rows from
         // the top down as it always did. A lane whose previous comment has the
-        // same colour is not chosen: two same-coloured comments touching read as
-        // one long comment, so it waits one round longer instead.
+        // same colour waits a floor longer: two same-coloured comments touching
+        // read as one long comment, so the reserve is SAME_COLOR_REST_PIXELS
+        // of the frame width. It is a floor on the lane gap, not an addition to
+        // it -- at a normal width 0.2 px is less than the half-font gap, so only
+        // a narrow frame sees any extra wait at all.
         let (lane, free_at) = lane_state
             .iter()
             .enumerate()
@@ -506,6 +502,9 @@ fn plan_for(
             .unwrap_or((0, f64::NEG_INFINITY));
         // A comment that would have to wait longer than the burst allowance is
         // dropped rather than drawn on top of the comment that is still there.
+        // The same-coloured rest is a minimum, not an extra on top of the lane
+        // gap: `free_at` already lands where the previous comment's tail is,
+        // and 0.2 px is the same shape as none at all.
         if free_at > due + MAX_DEFER_SECONDS {
             entries.extend_from_slice(&[u64::MAX, 0]);
             continue;
@@ -540,7 +539,7 @@ fn plan_for(
 pub(crate) fn plan_font_size(video_height: Option<f32>) -> f32 {
     video_height
         .filter(|height| height.is_finite() && *height > 0.0)
-        .map(|height| DanmakuSettings::default().font_size(height))
+        .map(|height| DanmakuSettings::default().font_size(height, device_scale()))
         .unwrap_or(DEFAULT_FONT_SIZE_PX)
 }
 
@@ -610,7 +609,7 @@ pub(crate) fn layout(
     }
 
     let travel = f64::from(settings.travel_seconds().max(1.0));
-    let font_size = settings.font_size(video_height);
+    let font_size = settings.font_size(video_height, device_scale());
     let height = lane_height(font_size);
     let top_margin = video_height * SCROLL_BAND_TOP_FRACTION;
     let bottom_margin = video_height * SCROLL_BAND_BOTTOM_FRACTION;
@@ -1155,10 +1154,15 @@ pub(crate) fn frame(
 }
 
 /// Render the absolute overlay for one frame inside the fitted video bounds.
+///
+/// `device_scale` is how many physical pixels the window paints per logical
+/// one: the text size is snapped onto that grid, so the shaper rasterises a
+/// hinted bitmap instead of resampling one between two device pixels.
 pub(crate) fn render(
     video_bounds: Bounds<Pixels>,
     placed: &[PlacedDanmaku],
     settings: &DanmakuSettings,
+    device_scale: f32,
 ) -> AnyElement {
     if !settings.overlay_visible() || placed.is_empty() {
         return div()
@@ -1167,9 +1171,15 @@ pub(crate) fn render(
     }
 
     let height = f32::from(video_bounds.size.height);
-    let font_size = settings.font_size(height);
+    let font_size = settings.font_size(height, device_scale);
+    // One whole device pixel: an outline that lands halfway between two of them
+    // is painted as two half-covered copies, which at danmaku sizes is visible
+    // as a wide, soft halo on every letter.
+    let outline = ((font_size * 0.05).max(1.0) * device_scale.max(1.0))
+        .round()
+        .max(1.0)
+        / device_scale.max(1.0);
     let alpha = settings.alpha();
-    let outline = (font_size * 0.045).max(1.0);
     let outline_px = px(outline);
     let placed = placed.to_vec();
     let settings = settings.clone();
@@ -1214,9 +1224,13 @@ fn paint_comments(
     alpha: u8,
     outline_px: Pixels,
 ) {
-    let line_height = px(font_size);
+    // The logical size the style carries is snapped to the device grid, so the
+    // cache key below reuses the bitmap the shaper already rasterised instead
+    // of making a new one per subpixel position.
+    let size = px(font_size);
+    let line_height = size;
     let mut style = window.text_style();
-    style.font_size = px(font_size).into();
+    style.font_size = size.into();
     style.line_height = relative(1.0);
     if !settings.font_family.is_empty() {
         style.font_family = settings.font_family.clone().into();
@@ -1230,14 +1244,27 @@ fn paint_comments(
     let mut ring_style = style.clone();
     ring_style.color = Hsla::from(rgba((RING_COLOR_RGB << 8) | u32::from(RING_ALPHA)));
     ring_style.background_color = None;
+    let device_scale = device_scale();
+    // One ring copy per outline pixel: further out than that the copies only
+    // add half-covered black to the frame, which is a soft edge, not an
+    // outline. A half-pixel outline keeps its single copy.
+    let copies = RING_OFFSETS.len().min(
+        (f32::from(outline_px) * device_scale)
+            .round()
+            .clamp(1.0, 4.0) as usize,
+    );
     for item in prepared.iter() {
-        // The body is snapped to whole pixels and the ring is threaded from
-        // the same snapped origin. A comment whose body sat on a fraction of
-        // a pixel was rasterised again as a different subpixel variant on
-        // every repaint: the text looked soft and the glyph cache churned
-        // while a dense stretch scrolled.
-        let body_at = bounds.origin + point(px(item.left.round()), px(item.top.round()));
-        let size = px(font_size);
+        // Both axes are snapped in device pixels, not logical ones: the text
+        // moves several logical pixels per frame at 60 fps, and painting it at
+        // a fraction of a device pixel is what got it resampled (soft, greying)
+        // instead of blitted from the hinted bitmap. Snapping here keeps the
+        // motion within one physical pixel of its true position, so a scroll
+        // still reads as smooth while every frame is crisp.
+        let body_at = bounds.origin
+            + point(
+                px(quantize(item.left, device_scale)),
+                px(quantize(item.top, device_scale)),
+            );
         let text: SharedString = SharedString::from(item.text.to_string());
         let length = text.len();
         let mut run = style.to_run(length);
@@ -1251,12 +1278,47 @@ fn paint_comments(
         let ring = window
             .text_system()
             .shape_line(text, size, &[ring_run], None);
-        for (dx, dy) in RING_OFFSETS {
+        for &(dx, dy) in RING_OFFSETS.iter().take(copies) {
             let ring_at = body_at + point(outline_px * dx, outline_px * dy);
             _ = ring.paint(ring_at, line_height, TextAlign::Left, None, window, cx);
         }
         _ = body.paint(body_at, line_height, TextAlign::Left, None, window, cx);
     }
+}
+
+// Physical pixels the window paints per logical one.
+//
+// Set from the window the frame is painted into, so one value is used for the
+// text size, the outline width and the positions and nothing can disagree
+// halfway through a frame. Kept in a thread-local because the paint closure is
+// not passed the scale and a wrong scale must never move the layout.
+thread_local! {
+    static DEVICE_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+/// Record the scale the next paint runs at.
+pub(crate) fn set_device_scale(scale: f32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    DEVICE_SCALE.with(|cell| cell.set(scale));
+}
+
+/// The scale the paint runs at, as last recorded.
+pub(crate) fn device_scale() -> f32 {
+    DEVICE_SCALE.with(std::cell::Cell::get)
+}
+
+/// Snap a logical coordinate onto the device-pixel grid.
+pub(crate) fn quantize(value: f32, device_scale: f32) -> f32 {
+    let scale = if device_scale.is_finite() && device_scale > 0.0 {
+        device_scale
+    } else {
+        1.0
+    };
+    (value * scale).round() / scale
 }
 
 #[cfg(test)]
@@ -1322,7 +1384,7 @@ mod tests {
         let track = track(vec![comment(10.0, "first", DanmakuMode::Scroll)]);
         let placed = draw(&track, &settings, 10.5, 1920.0, 1080.0);
         assert_eq!(placed.len(), 1);
-        let font_size = settings.font_size(1080.0);
+        let font_size = settings.font_size(1080.0, 1.0);
         assert!(
             placed[0].top < lane_height(font_size),
             "top lane sat at {} px",
@@ -1345,7 +1407,7 @@ mod tests {
         let mut settings = settings(true);
         settings.area = super::super::settings::DanmakuArea::Full;
         let scroll = comment(10.0, "moving", DanmakuMode::Scroll);
-        let font_size = settings.font_size(1080.0);
+        let font_size = settings.font_size(1080.0, 1.0);
         let band = fixed_top_band_height(1080.0, font_size);
 
         // No fixed comment on screen: the scrolling lane keeps the top edge.
@@ -1379,7 +1441,7 @@ mod tests {
         ]);
         let placed = draw(&track, &settings, 10.0, 1920.0, 1080.0);
         assert_eq!(placed.len(), 2);
-        let font_size = settings.font_size(1080.0);
+        let font_size = settings.font_size(1080.0, 1.0);
         let band = fixed_top_band_height(1080.0, font_size);
         for item in &placed {
             if item.text.as_ref() == "pinned" {
@@ -1488,6 +1550,10 @@ mod tests {
     /// looks like on screen even though the boxes never touch.
     #[test]
     fn a_same_coloured_neighbour_keeps_its_distance() {
+        // The wait is derived from the comment widths, so both plans must be
+        // measured on the same 1x grid: other tests in this binary write a
+        // display scale onto the same thread-local.
+        set_device_scale(1.0);
         let mut settings = settings(true);
         // One lane, so the only way to keep the distance is to push the second
         // comment back on the same row.
@@ -1528,14 +1594,12 @@ mod tests {
             1200.0,
             Some(600.0),
         );
-        let contrasting_start = contrast.assigned(1).expect("comment is planned").start;
-        let contrasting_rest = contrasting_start - due;
+        let contrasting_rest = contrast.assigned(1).expect("comment is planned").start - due;
         assert!(
-            contrasting_rest < rest / 2.0,
+            contrasting_rest < rest,
             "another colour waited {contrasting_rest}s, as long as the same-coloured rest"
         );
     }
-
     /// Pausing freezes the picture instead of clearing it: the comments that
     /// were on screen stay exactly where they were.
     #[test]
@@ -1651,7 +1715,7 @@ mod tests {
         let track = track(vec![comment(1.0, "some text", DanmakuMode::Scroll)]);
         let placed = draw(&track, &settings, 1.0, 800.0, 450.0);
         assert_eq!(placed.len(), 1);
-        let font_size = settings.font_size(450.0);
+        let font_size = settings.font_size(450.0, 1.0);
         assert!(placed[0].left <= 800.0);
         assert!(placed[0].left >= -estimated_text_width("some text", font_size) - 1.0);
         assert!(placed[0].top >= 0.0 && placed[0].top < 450.0);

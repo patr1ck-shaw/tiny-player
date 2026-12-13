@@ -268,14 +268,16 @@ impl DanmakuSettings {
         self
     }
 
-    /// Step the pixel size used by the in-player panel by [`FONT_SIZE_STEP_PX`]
-    /// and stop at the ends.
+    /// Step the pixel size used by the in-player panel up or down by one and
+    /// stop at the ends.
     ///
-    /// A fixed step rather than presets: text over video is judged by eye, and a
+    /// A ±1 px step rather than presets: text over video is judged by eye, and a
     /// preset ladder either jumps too far in one press or is too coarse to land
-    /// on the size that reads best for a given video height. A stored size that
-    /// is not on the grid (typed in the settings window, or left over from an
-    /// older build) moves to the next grid value in the pressed direction.
+    /// on the size that reads best for a given video height. One pixel is also
+    /// the only step that keeps a size which was already on the physical-pixel
+    /// grid of the display; a 2 px ladder snapped to a device grid makes every
+    /// other press change the size by 3 px and the in-between sizes unusable.
+    /// A stored size that is off the grid still moves in the pressed direction.
     pub(crate) fn stepping_font_size(mut self, up: bool) -> Self {
         let step = f64::from(FONT_SIZE_STEP_PX);
         let current = f64::from(self.font_size_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX));
@@ -374,14 +376,23 @@ impl DanmakuSettings {
     }
 
     /// Font size in pixels for a given video height.
-    pub(crate) fn font_size(&self, video_height: f32) -> f32 {
+    ///
+    /// `device_scale` is how many physical pixels the window paints per logical
+    /// one. The size is snapped to that grid before it is handed to the shaper:
+    /// a text run whose size falls between two device pixels is rasterised as a
+    /// resampled bitmap (grey, soft letters), while a size on the grid lands on
+    /// the coverage HintingDPI produces for it and stays crisp. It also makes
+    /// the 1 px stepper move one physical pixel at a time on a HiDPI window
+    /// instead of 1.5 logical ones.
+    pub(crate) fn font_size(&self, video_height: f32, device_scale: f32) -> f32 {
         let scaled = (video_height * 0.038).clamp(14.0, 44.0) * self.font_scale.factor();
         let px = self.font_size_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX);
-        if (px - DEFAULT_FONT_SIZE_PX).abs() < f32::EPSILON {
+        let base = if (px - DEFAULT_FONT_SIZE_PX).abs() < f32::EPSILON {
             scaled
         } else {
             scaled * (px / DEFAULT_FONT_SIZE_PX)
-        }
+        };
+        snap_to_device_pixels(base, device_scale)
     }
 
     /// Lane cap used by the overlay layout.
@@ -395,10 +406,14 @@ pub(crate) const MIN_MAX_LANES: usize = 1;
 pub(crate) const MAX_MAX_LANES: usize = 24;
 pub(crate) const DEFAULT_MAX_LANES: usize = 24;
 
-/// Pixel sizes the in-player panel can switch between: a fixed 2 px step from
-/// the minimum to the maximum, which is fine enough to land on the size that
-/// reads best over the video without a preset ladder in between.
-pub(crate) const FONT_SIZE_STEP_PX: f32 = 2.0;
+/// One press of the font stepper moves the size by this many base pixels.
+///
+/// A constant instead of an inline literal because the stepper, its tests and
+/// the panel's own stepping all have to agree on what "one step" is. One pixel
+/// is the only step that keeps a size which already sits on the display's
+/// physical-pixel grid on it; a coarser ladder snapped to a HiDPI grid makes
+/// every other press jump two or three physical pixels instead of one.
+pub(crate) const FONT_SIZE_STEP_PX: f32 = 1.0;
 pub(crate) const MIN_FONT_SIZE_PX: f32 = 12.0;
 pub(crate) const MAX_FONT_SIZE_PX: f32 = 48.0;
 pub(crate) const DEFAULT_FONT_SIZE_PX: f32 = 22.0;
@@ -406,6 +421,29 @@ pub(crate) const DEFAULT_FONT_SIZE_PX: f32 = 22.0;
 /// A dedicated CJK UI face bent to semibold reads far crisper over video at
 /// danmaku sizes than the compact application default.
 pub(crate) const DEFAULT_FONT_FAMILY: &str = "Microsoft YaHei UI";
+
+/// Snap a text size onto the window's physical-pixel grid.
+///
+/// A size on the grid is the only one the text system rasterises from its own
+/// coverage; everything else is scaled between two of those bitmaps, which at
+/// danmaku sizes is exactly the soft, greyish look readers call "blurry". The
+/// grid is also what a step has to move by, so a 1080p video on a 150 % window
+/// (1.5 physical pixels per logical one) steps 3 physical pixels rather than
+/// landing between two of them.
+///
+/// Values are kept away from zero, where rounding would erase the text.
+pub(crate) fn snap_to_device_pixels(size: f32, device_scale: f32) -> f32 {
+    if !size.is_finite() || size <= 0.0 {
+        return DEFAULT_FONT_SIZE_PX;
+    }
+    let scale = if device_scale.is_finite() && device_scale > 0.0 {
+        device_scale
+    } else {
+        1.0
+    };
+    let snapped = (size * scale).round() / scale;
+    snapped.max(1.0 / scale)
+}
 
 /// One selectable overlay face.
 pub(crate) struct FontFamilyPreset {
@@ -615,8 +653,50 @@ mod tests {
             font_scale: DanmakuFontScale::Large,
             ..DanmakuSettings::default()
         };
-        assert!(settings.font_size(100.0) >= 14.0);
-        assert!(settings.font_size(4000.0) <= 44.0 * 1.35 + f32::EPSILON);
+        assert!(settings.font_size(100.0, 1.0) >= 14.0);
+        assert!(settings.font_size(4000.0, 1.0) <= 44.0 * 1.35 + f32::EPSILON);
+    }
+
+    /// The size handed to the shaper has to land on the window's physical-pixel
+    /// grid, whatever the video height and the scale multiplies it to.
+    #[test]
+    fn font_size_snaps_onto_the_device_pixel_grid() {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            for height in [320.0_f32, 480.0, 720.0, 1080.0, 1440.0, 2160.0] {
+                let size = DanmakuSettings::default().font_size(height, scale);
+                let device = size * scale;
+                assert!(
+                    (device - device.round()).abs() < 1.0e-3,
+                    "{size}px at {scale}x is not on the device grid"
+                );
+            }
+        }
+        // A scale the window could report before its first frame is not a
+        // reason to return a zero-sized font.
+        assert!(DanmakuSettings::default().font_size(720.0, 0.0) > 0.0);
+        assert!(DanmakuSettings::default().font_size(720.0, f32::NAN) > 0.0);
+    }
+
+    /// One press moves one physical pixel: that is the finest step a display
+    /// can show, and the reason the panel does not use a coarser ladder.
+    #[test]
+    fn a_font_step_is_one_physical_pixel_on_a_hidpi_window() {
+        let settings = DanmakuSettings::default();
+        let before = settings.font_size(1080.0, 1.5);
+        let after = settings
+            .clone()
+            .stepping_font_size(true)
+            .font_size(1080.0, 1.5);
+        // The size is derived from `font_size_px` relative to the default, so
+        // one logical pixel of the base size is a fraction of the painted one;
+        // what must hold is that the painted size moved by a whole number of
+        // device pixels.
+        let step_device = (after - before) * 1.5;
+        assert!(
+            (step_device - step_device.round()).abs() < 1.0e-3,
+            "a press moved the text {step_device} device pixels"
+        );
+        assert!(after > before, "an upward press grows the text");
     }
 
     #[test]
@@ -653,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn font_size_steps_by_two_pixels_and_stops_at_the_ends() {
+    fn font_size_steps_one_pixel_at_a_time_and_stops_at_the_ends() {
         let settings = DanmakuSettings::default();
         let bigger = settings.clone().stepping_font_size(true);
         assert!((bigger.font_size_px - (settings.font_size_px + FONT_SIZE_STEP_PX)).abs() < 1.0e-6);
@@ -661,7 +741,7 @@ mod tests {
         assert!(
             (smaller.font_size_px - (settings.font_size_px - FONT_SIZE_STEP_PX)).abs() < 1.0e-6
         );
-        // The ends stop instead of wrapping: 2 px steps over the whole range
+        // The ends stop instead of wrapping: the stepper over the whole range
         // would otherwise jump from the largest size back to the smallest.
         let top = DanmakuSettings {
             font_size_px: MAX_FONT_SIZE_PX,

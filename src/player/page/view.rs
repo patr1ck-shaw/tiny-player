@@ -114,8 +114,8 @@ impl Render for PlaybackPage {
                     .child(match danmaku_frame.as_ref() {
                         // One frame, one clock advance: the frame built above for
                         // the animation request is the one that gets painted.
-                        Some(frame) => self.render_danmaku_frame(frame, cx),
-                        None => self.render_danmaku_overlay(cx),
+                        Some(frame) => self.render_danmaku_frame(frame, window, cx),
+                        None => self.render_danmaku_overlay(window, cx),
                     }),
             ))
             .when_some(status, |this, status| {

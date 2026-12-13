@@ -48,8 +48,28 @@ impl PlaybackPage {
     }
 
     /// Search for the title typed into the panel.
+    ///
+    /// Pressing search again on the words that are already playing is the one
+    /// thing a user does to make sure the overlay is right, so it must not undo
+    /// what it is looking at: the same title with a track (or a pick being
+    /// fetched) repaints instead of re-matching, and only a different title or
+    /// a failed match starts a request.
     pub(super) fn submit_danmaku_query(&mut self, cx: &mut Context<Self>) {
-        let query = self.danmaku_query.clone();
+        let query = self.danmaku_query.trim().to_string();
+        let playing = query == self.danmaku_title.trim() || query == self.title.trim();
+        let settled = self.danmaku.track().is_some() || {
+            // A pick or a match on the wire is what "the same search" means:
+            // nothing about it changed, so there is nothing to fetch.
+            !self.danmaku.matches().is_empty()
+                && self.danmaku.error().is_none()
+                && self.danmaku.is_loading()
+        };
+        if playing && settled {
+            self.danmaku
+                .set_hint("这句标题已经载入，改标题才会重新搜索".into());
+            cx.notify();
+            return;
+        }
         self.search_danmaku(&query, cx);
     }
 

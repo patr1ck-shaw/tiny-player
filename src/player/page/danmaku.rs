@@ -325,7 +325,12 @@ impl PlaybackPage {
     pub(super) fn danmaku_font_size(&self, cx: &gpui::App) -> f32 {
         let settings = DanmakuSettings::get(cx);
         self.fitted_video_bounds()
-            .map(|bounds| settings.font_size(f32::from(bounds.size.height)))
+            .map(|bounds| {
+                settings.font_size(
+                    f32::from(bounds.size.height),
+                    crate::danmaku::overlay::device_scale(),
+                )
+            })
             .unwrap_or(settings.font_size_px)
     }
 
@@ -337,12 +342,16 @@ impl PlaybackPage {
         aspect_fit_bounds(video_bounds, source_size)
     }
 
-    pub(super) fn render_danmaku_overlay(&self, cx: &gpui::App) -> AnyElement {
+    pub(super) fn render_danmaku_overlay(
+        &self,
+        window: &mut gpui::Window,
+        cx: &gpui::App,
+    ) -> AnyElement {
         let frame = match self.danmaku_frame(cx) {
             Some(frame) => frame,
             None => return self.empty_danmaku_overlay(""),
         };
-        self.render_danmaku_frame(&frame, cx)
+        self.render_danmaku_frame(&frame, window, cx)
     }
 
     /// Paint a frame that `Render` already built, so one repaint advances the
@@ -350,11 +359,19 @@ impl PlaybackPage {
     pub(super) fn render_danmaku_frame(
         &self,
         frame: &overlay::DanmakuFrame,
+        window: &mut gpui::Window,
         cx: &gpui::App,
     ) -> AnyElement {
         let settings = DanmakuSettings::get(cx);
+        // The scale is recorded before anything is measured or painted: the
+        // size, the outline and the snapped positions all read it, and a frame
+        // laid out at one scale and painted at another is exactly the resampled
+        // text this exists to avoid.
+        overlay::set_device_scale(window.scale_factor());
         match frame.bounds() {
-            Some(bounds) => overlay::render(bounds, &frame.placed, &settings),
+            Some(bounds) => {
+                overlay::render(bounds, &frame.placed, &settings, window.scale_factor())
+            }
             None => self.empty_danmaku_overlay(frame.cadence()),
         }
     }
