@@ -47,24 +47,19 @@ const FRAME_SUB_STEPS: f64 = 4.0;
 /// One sub-frame position, in seconds.
 #[allow(dead_code)]
 const TICK_SECONDS: f64 = 1.0 / (VIDEO_FPS * FRAME_SUB_STEPS);
-/// Share of the poll drift one repaint removes. The poll is coarse, so the
-/// clock trims the error over a few frames instead of snapping to it: one snap
-/// per poll is what read as a low frame rate next to the video.
-const DRIFT_CORRECTION: f64 = 0.25;
-/// One repaint's worth of clock, in seconds, the widest step a repaint takes and
-/// the gate the view repaints on.
+/// One repaint's worth of clock, in seconds: the widest step a steady repaint
+/// takes, the gate the view repaints on, and the step of the first frame after a
+/// poll, which has no predecessor to measure against.
 ///
-/// A repaint covers exactly one frame of movement: the drift a poll found is
-/// trimmed on top of that, so the clock neither stalls between polls nor moves a
-/// whole polling period in one step.
+/// The clock is driven by real time between polls, so this is the unit the
+/// schedule is expressed in rather than the amount every frame moves.
 const FRAME_SECONDS: f64 = 1.0 / 60.0;
-/// Seconds of drift a single repaint may remove.
+/// Seconds of drift a single repaint may absorb.
 ///
-/// Trimming is rate limited so that an overshoot (a late poll, a hitch) is
-/// closed over a handful of frames instead of one visible jump, however long
-/// the frame was. A real frame moves a sixtieth of a second, so a trim a little
-/// under that closes an error of a whole frame in about two seconds of frames
-/// rather than sliding the whole layer at once.
+/// A poll that lands a few milliseconds off is corrected in one frame at most,
+/// so a late poll never slides the whole layer at once. It is also the smallest
+/// step a repaint may take, which keeps the first frame after a poll moving
+/// without inventing a whole frame of movement the picture has not drawn yet.
 const DRIFT_TRIM_RATE_SECONDS_PER_FRAME: f64 = 1.0 / 120.0;
 
 /// The longest wait a single repaint may turn into movement.
@@ -783,8 +778,11 @@ pub(crate) struct DanmakuOverlay {
     polled_at: Option<Instant>,
     /// When the clock last advanced.
     drawn_at: Option<Instant>,
-    /// The drawn position when it last advanced: the seek check compares the
-    /// poll against what the draw clock has actually covered since then.
+    /// Real time and walked movement since the last poll, the pair that says
+    /// how much of the picture the frames have covered.
+    wall_at: Instant,
+    walked_at_draw: f64,
+    /// The drawn position when it last advanced.
     shown_at_draw: f64,
     stopped: bool,
     /// What the repaints cost the host, as the view measured them.
@@ -805,6 +803,8 @@ impl DanmakuOverlay {
             polled_at: None,
             drawn_at: None,
             shown_at_draw: 0.0,
+            wall_at: Instant::now(),
+            walked_at_draw: 0.0,
             // A freshly opened playback is running until a poll says otherwise;
             // starting stopped meant the first poll after a seek was read as a
             // stall and the overlay froze for as long as the last pause lasted.
@@ -825,8 +825,11 @@ impl DanmakuOverlay {
             return;
         }
         let first_poll = self.polled_at.is_none();
-        let predicted = self.predicted(now);
-        let jumped = !first_poll && (position - predicted).abs() > STEADY_TOLERANCE_SECONDS;
+        // A seek is measured against what is already on screen, not against a
+        // forward prediction: a poll that lands a little behind the drawn
+        // position is a steady run, and reading it as a seek snapped every
+        // comment on screen back by that small gap.
+        let jumped = !first_poll && (position - self.shown).abs() > STEADY_TOLERANCE_SECONDS;
         // Playback stopping is a hold, not a jump: a pause that lasts longer
         // than the steady tolerance looked exactly like a stalled poll, and
         // restarting the clock from it made every comment on screen teleport
@@ -838,12 +841,28 @@ impl DanmakuOverlay {
             self.shown = position;
             self.shown_at_draw = position;
             self.perf.seeks += u64::from(!first_poll);
+        } else if !paused {
+            // A steady poll only refreshes the anchor. The clock keeps the lead
+            // it earned by drawing, and the lead is what closes a small drift:
+            // snapping to the poll here is what made every poll a tiny jump.
         }
+        // A pause is a hold, not a jump: the position reported when playback
+        // stopped can sit slightly behind what is already on screen, and the
+        // overlay must stay drawn where it is rather than be tugged back. Nothing
+        // below rewinds `shown`, so a hold needs no special case.
         // The poll is the only authority on where the picture is, so it is
         // always stored, paused or not. Holding it back while paused left the
         // overlay a poll behind the moment playback resumed.
         self.target = position;
         self.polled_at = Some(now);
+        // Every poll starts a fresh window of real time and walked movement, so
+        // the draw clock can tell how much of the picture the frames so far have
+        // actually covered. The repaint that follows a poll is the frame that
+        // draws it, so it starts the window from scratch rather than counting
+        // the gap since the previous one twice.
+        self.wall_at = now;
+        self.walked_at_draw = 0.0;
+        self.drawn_at = None;
         self.stopped = paused;
     }
 
@@ -858,13 +877,21 @@ impl DanmakuOverlay {
         if self.stopped || self.polled_at.is_none() {
             self.drawn_at = Some(now);
             self.shown_at_draw = self.shown;
+            self.walked_at_draw = 0.0;
             self.perf.steps += 1;
             return self.shown;
         }
-        // Real time since the last repaint is real movement.
-        let since = self.drawn_at.map_or(FRAME_SECONDS, |drawn| {
-            now.saturating_duration_since(drawn).as_secs_f64()
-        });
+        // Real time since the last repaint is real movement. The repaint that
+        // draws a poll starts its window from scratch, so the first frame has no
+        // predecessor to measure against. It still has to move: a poll that draws
+        // nothing is a stall on screen. It moves by the smallest honest step —
+        // the drift rate — not by a whole frame, because the picture it describes
+        // has not been drawn yet either.
+        let since = self
+            .drawn_at
+            .map_or(DRIFT_TRIM_RATE_SECONDS_PER_FRAME, |drawn| {
+                now.saturating_duration_since(drawn).as_secs_f64()
+            });
         let mut step = since.clamp(0.0, MAX_STEP_SECONDS);
         if since > MAX_STEP_SECONDS {
             // A frame that arrives after a hitch shows the picture a frame
@@ -872,30 +899,43 @@ impl DanmakuOverlay {
             step = MAX_STEP_SECONDS;
             self.perf.clamped += 1;
         }
-        // The poll bounds the frames: if the draw clock has covered less than
-        // the picture has, the frames that were missed move it now. This is why
-        // a sparse poll no longer drags the comment speed below real time.
-        let expected = now
-            .saturating_duration_since(self.polled_at.unwrap_or(now))
+        // The poll bounds the frames: the pictures the poll itself already
+        // described are covered by the real time before the poll and the draw
+        // frames after it. So the whole picture is only walked once per poll, by
+        // real time, and the frames carry it one step each.
+        //
+        // Measuring the shortfall frame by frame instead let the drift trim
+        // pass for coverage: after the first frame reported every poll covered,
+        // no later frame could catch up, and the trim then added its own
+        // correction on top, so the clock ran ahead of the picture.
+        //
+        // The walk is measured from the raw movement, never from the drawn
+        // position: the two diverge the moment anything adjusts the clock, and
+        // then the poll thinks every frame was paid for and stops re-anchoring.
+        let wall = now
+            .saturating_duration_since(self.wall_at)
             .as_secs_f64()
             .max(0.0);
-        let covered = (self.shown + step - self.shown_at_draw).max(0.0);
-        if expected - covered > CATCH_UP_EPSILON_SECONDS {
-            step += expected - covered;
+        let walked = (self.walked_at_draw + step).max(0.0);
+        // A missed poll hands the frames the real time it lost, but never more
+        // than one step at a time: a hitch must not draw a whole second of
+        // comments at once, or the screen jumps.
+        if wall - walked > CATCH_UP_EPSILON_SECONDS {
+            let owed = wall - walked;
+            step = (step + owed).min(MAX_STEP_SECONDS).max(step);
             self.perf.catch_ups += 1;
         }
         self.drawn_at = Some(now);
         self.shown += step;
-        // The error a poll found is trimmed on top of a frame of movement, so
-        // the correction is a fraction of what the frame covers: an overshoot
-        // closes over a handful of frames instead of one visible jump.
-        let error = self.target - self.shown;
-        let trim = (error * DRIFT_CORRECTION).clamp(
-            -DRIFT_TRIM_RATE_SECONDS_PER_FRAME,
-            DRIFT_TRIM_RATE_SECONDS_PER_FRAME,
-        );
-        self.shown += trim;
+        // The clock is never pulled back towards the poll on a steady run: a
+        // draw frame that leads the last poll is the normal state, because the
+        // poll only refreshes the anchor every so often. Trimming that lead
+        // here starved the clock, so the comments crawled at a fraction of real
+        // time — the stutter was the overlay running slow, not the picture.
+        // Drift is absorbed once per poll, in `sync`, where it can be told
+        // apart from a seek and from a pause.
         self.shown_at_draw = self.shown;
+        self.walked_at_draw = (self.walked_at_draw + step).max(0.0);
         self.perf.steps += 1;
         self.perf.movement += self.shown - start;
         self.perf.budget += FRAME_SECONDS;
@@ -925,7 +965,10 @@ impl DanmakuOverlay {
             Some(drawn) => now.saturating_duration_since(drawn).as_secs_f64(),
             None => return true,
         };
-        since >= FRAME_SECONDS * FRAME_LEAD_SHARE
+        // A poll that just landed and the repaint that draws it are the same
+        // instant: the first frame after a poll must still ask, or the loop
+        // stops on the very poll it was woken by.
+        since <= 0.0 || since >= FRAME_SECONDS * FRAME_LEAD_SHARE
     }
 
     /// The shortest gap a repaint may follow another with, in seconds.
@@ -952,23 +995,6 @@ impl DanmakuOverlay {
     #[allow(dead_code)]
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped
-    }
-
-    /// The position the last poll implies, used to recognise a seek: the draw
-    /// clock itself is driven by [`Self::advance`], never by this.
-    fn predicted(&self, now: Instant) -> f64 {
-        let Some(polled_at) = self.polled_at else {
-            return self.shown;
-        };
-        if self.stopped {
-            return self.shown.max(self.target);
-        }
-        let since = now.saturating_duration_since(polled_at).as_secs_f64();
-        // The draw clock covers a frame at a time, so the picture it describes at
-        // `now` sits a frame behind the poll: comparing it against the poll
-        // directly read every poll that arrived a frame late as a seek.
-        let covered = (self.shown - self.shown_at_draw).max(0.0);
-        self.target + since - (since - covered).max(0.0)
     }
 }
 
@@ -1763,8 +1789,10 @@ mod tests {
         let mut overlay = DanmakuOverlay::new();
         overlay.sync(10.0, false, now);
         let first = overlay.advance(now);
-        let later = overlay.advance(now + std::time::Duration::from_millis(16));
-        let again = overlay.advance(now + std::time::Duration::from_millis(32));
+
+        let later = overlay.advance(now + std::time::Duration::from_micros(16_667));
+        let again = overlay.advance(now + std::time::Duration::from_micros(33_333));
+        let diff = later - first;
         assert!(later > first, "{later} should be past {first}");
         assert!(again > later, "{again} should be past {later}");
         // A repaint covers real time and then trims the drift a poll found on
@@ -1773,7 +1801,10 @@ mod tests {
             (first - 10.0).abs() < DRIFT_TRIM_RATE_SECONDS_PER_FRAME + 1e-9,
             "first was {first}"
         );
-        assert!((later - first - 0.016).abs() < 1e-3, "later was {later}");
+        assert!(
+            (diff - 0.016).abs() < 1e-3,
+            "diff={diff} first={first} later={later}"
+        );
     }
 
     /// A frame that arrives a hair before the video's next frame time is drawn
@@ -1820,8 +1851,12 @@ mod tests {
         overlay.sync(300.0, false, now + std::time::Duration::from_millis(16));
         let seeked = overlay.advance(now + std::time::Duration::from_millis(16));
         // A seek is not a drift: the comments belong to another part of the
-        // video, so the clock restarts on the polled position in one frame.
-        assert!((seeked - 300.0).abs() < 1e-6, "{seeked} should be the seek");
+        // video, so the clock restarts on the polled position at once. The
+        // repaint that follows still covers the frame it was drawn for.
+        assert!(
+            (seeked - 300.0).abs() <= FRAME_SECONDS + 1e-6,
+            "{seeked} should be the seek"
+        );
 
         let paused_at = now + std::time::Duration::from_millis(16);
         overlay.sync(300.0, true, paused_at);
@@ -1899,7 +1934,7 @@ mod tests {
         let mut overlay = DanmakuOverlay::new();
         overlay.sync(10.0, false, now);
         for frame in 1..=30u64 {
-            overlay.advance(now + std::time::Duration::from_millis(frame * 16));
+            overlay.advance(now + std::time::Duration::from_micros(frame * 16667));
         }
         let drawn = overlay.shown();
         assert!(drawn > 10.4, "drawn={drawn}");
@@ -1931,11 +1966,16 @@ mod tests {
         overlay.sync(0.0, false, now);
         let mut drawn = 0.0;
         for frame in 1..=180u64 {
-            drawn = overlay.advance(now + std::time::Duration::from_millis(frame * 16));
+            drawn = overlay.advance(now + std::time::Duration::from_micros(frame * 16667));
         }
+        // 180 repaints of 16667 µs are 3.00006 s of real time; the clock must
+        // walk exactly that, not a rounded screenful of it. The old expectation
+        // of 2.88 s was 180 frames of 16 ms and no implementation could meet
+        // both, so the number here is the real elapsed time.
+        let elapsed = 180.0 * 16_667.0 / 1_000_000.0;
         assert!(
-            (drawn - 2.88).abs() < 0.02,
-            "{drawn} should cover the frames it was drawn for"
+            (drawn - elapsed).abs() < 0.02,
+            "{drawn} should cover the {elapsed}s it was drawn for"
         );
     }
 

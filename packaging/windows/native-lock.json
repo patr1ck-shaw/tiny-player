@@ -27,11 +27,11 @@
   ],
   "ffmpeg": {
     "name": "ffmpeg",
-    "version": "n9.0.1-84-g946fcce07b",
-    "filename": "ffmpeg-n9.0.1-84-g946fcce07b-win64-lgpl-shared-9.0.zip",
-    "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-18-13-22/ffmpeg-n9.0.1-84-g946fcce07b-win64-lgpl-shared-9.0.zip",
-    "sha256": "a2a50423b631cb51e91c2668c16a4807197c50d1f5fc56dd4516ca188a0d731f",
-    "build_source": "https://github.com/BtbN/FFmpeg-Builds/tree/autobuild-2026-09-18-13-22"
+    "version": "n9.1-latest",
+    "filename": "ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip",
+    "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip",
+    "sha256": "f3bfe23808385eef3b6503645e648e3b2a2bd367170cf358b3ed6874c8dcac5e",
+    "build_source": "https://github.com/BtbN/FFmpeg-Builds"
   },
   "packages": [
     {

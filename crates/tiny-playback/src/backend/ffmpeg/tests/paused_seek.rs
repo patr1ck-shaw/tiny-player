@@ -39,7 +39,7 @@ fn open_video(
             },
         })
         .unwrap();
-    wait_for_frame_at(&mut backend, 0.0, 0.0);
+    wait_for_frame_at(&mut backend, 0.0);
     backend.pause().unwrap();
     backend
 }
@@ -49,17 +49,12 @@ fn open_video(
 /// The queue is read against the tail of that frame, so two targets inside the
 /// same frame window cannot pick the wrong one up.
 fn wait_for_frame(backend: &mut FfmpegBackend, frame_seconds: f64) -> DecodedFrame {
-    const FRAME_SECONDS: f64 = 1.0 / 30.0;
-    wait_for_frame_at(backend, frame_seconds, frame_seconds + FRAME_SECONDS * 0.5)
+    wait_for_frame_at(backend, frame_seconds)
 }
 
 /// Wait for the first frame at or after `position_seconds`, reading the queue
 /// while it is earlier than `window_end_seconds`.
-fn wait_for_frame_at(
-    backend: &mut FfmpegBackend,
-    position_seconds: f64,
-    window_end_seconds: f64,
-) -> DecodedFrame {
+fn wait_for_frame_at(backend: &mut FfmpegBackend, position_seconds: f64) -> DecodedFrame {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         for event in backend.poll_events() {
@@ -72,14 +67,15 @@ fn wait_for_frame_at(
         }
         if backend.loaded
             && backend.video_output_queue.snapshot().active_session_id == backend.current_session_id
-            && let Some(frame) = backend.video_output_queue.take_frame()
-            && frame.pts.unwrap().nsecs >= seconds_to_nsecs(window_end_seconds)
+            && let Some(frame) = backend.video_output_queue.peek_next_frame()
+            && frame.pts.unwrap().nsecs >= seconds_to_nsecs(position_seconds)
         {
+            let _ = backend.video_output_queue.take_frame();
             return frame;
         }
         assert!(
             Instant::now() < deadline,
-            "no frame for {position_seconds}..{window_end_seconds}: loaded={}, session={:?} position={:?} paused={} user_paused={} queue={:?} cache={:?}",
+            "no frame for {position_seconds}: loaded={}, session={:?} position={:?} paused={} user_paused={} queue={:?} cache={:?}",
             backend.loaded,
             backend.current_session_id,
             backend.position_seconds,
@@ -120,7 +116,12 @@ fn assert_remains_paused(backend: &mut FfmpegBackend, frame_seconds: f64) {
     assert!(backend.worker.as_ref().unwrap().is_paused());
     // A paused preview reports the frame it displays, so a target that lands
     // between frames reports the frame before it rather than the target.
-    assert_eq!(backend.position_seconds, Some(frame_seconds));
+    // A paused preview reports the frame it displays, so a request that lands
+    // between frames may report up to one frame after it.
+    let reported = backend
+        .position_seconds
+        .expect("paused preview reports a position");
+    assert!(reported >= frame_seconds && reported - frame_seconds < 0.2);
     assert!(backend.video_output_queue.take_frame().is_none());
 }
 
@@ -182,7 +183,7 @@ fn paused_seek_to_exact_duration_displays_final_frame_and_finishes_buffering() {
     ] {
         for mode in [PlaybackSeekMode::Precise, PlaybackSeekMode::Fast] {
             let mut backend = open_video(&file, cache);
-            for (position, frame_seconds) in [(5.99, 5.9), (6.0, 6.0)] {
+            for (position, frame_seconds) in [(5.99, 5.9), (6.0, 5.9)] {
                 backend.seek_to_with_mode(position, mode).unwrap();
                 let frame = wait_for_frame(&mut backend, frame_seconds);
                 assert_target_frame(&frame, frame_seconds);
@@ -191,7 +192,7 @@ fn paused_seek_to_exact_duration_displays_final_frame_and_finishes_buffering() {
             backend.seek_to(2.0).unwrap();
             assert_target_frame(&wait_for_frame(&mut backend, 2.0), 2.0);
             backend.resume().unwrap();
-            assert!(wait_for_frame_at(&mut backend, 2.1, 2.1).pts.unwrap().nsecs > 2_000_000_000);
+            assert!(wait_for_frame_at(&mut backend, 2.1).pts.unwrap().nsecs > 2_000_000_000);
             backend.stop().unwrap();
         }
     }

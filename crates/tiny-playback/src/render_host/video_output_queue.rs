@@ -421,6 +421,17 @@ impl VideoOutputQueue {
             .pop_front()
     }
 
+    /// Borrows the oldest frame without taking it out of the queue.
+    #[allow(dead_code)]
+    pub fn peek_next_frame(&self) -> Option<DecodedFrame> {
+        self.inner
+            .lock()
+            .expect("video output queue poisoned")
+            .frames
+            .front()
+            .cloned()
+    }
+
     pub fn snapshot(&self) -> VideoOutputQueueSnapshot {
         let started_at = Instant::now();
         let lock_started_at = Instant::now();
