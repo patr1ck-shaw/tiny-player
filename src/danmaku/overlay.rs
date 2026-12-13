@@ -1414,7 +1414,13 @@ fn the_ring_is_painted_one_step_per_device_pixel() {
     // One step per whole device pixel of ring width, and never past
     // RING_STEPS: the steps are what fills the ring, so a fractional one
     // would leave a gap between two copies.
-    for (width, expected) in [(1.0f32, 1usize), (2.0, 2), (2.6, 3), (0.4, 1), (9.0, RING_STEPS)] {
+    for (width, expected) in [
+        (1.0f32, 1usize),
+        (2.0, 2),
+        (2.6, 3),
+        (0.4, 1),
+        (9.0, RING_STEPS),
+    ] {
         assert_eq!(outline_steps(width), expected, "width={width}");
     }
 }
