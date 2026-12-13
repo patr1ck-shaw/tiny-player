@@ -1,4 +1,4 @@
-﻿//! Danmaku overlay layout and rendering.
+//! Danmaku overlay layout and rendering.
 //!
 //! Lane assignment is kept apart from drawing on purpose:
 //!
@@ -674,7 +674,30 @@ pub(crate) fn layout(
         }
         match comment.mode {
             DanmakuMode::Scroll => {
-                let left = travel_position(video_width, width, elapsed, travel);
+                // Drawn where the comment will be when this repaint is on the
+                // screen, not where the clock says it is now.
+                //
+                // A repaint is composed at once and presented at the next
+                // vsync, and a backend that is still presenting holds it for
+                // one more if a swap has not come round by the time it wants
+                // one, so a comment drawn at the current position is already a
+                // frame or two behind the picture it lies over. A scroll is
+                // read by how far it moved between two glances, so that lag is
+                // exactly what made it look smeared: the picture is crisp
+                // because the video is decoded for the frames the compositor
+                // shows, while the comments were a frame behind the clock.
+                //
+                // The lead is a position offset, never an animation of its own:
+                // it comes off the picture's own position, so a pause parks
+                // every comment exactly where the video stopped. It grows with
+                // the elapsed share of the travel and dies off at both ends, so
+                // a comment is still at the right edge the instant it enters and
+                // still leaves when it really would; it moves at the speed it
+                // really will, from the place it really would be.
+                let lead = f64::from(PRESENT_LEAD_SECONDS)
+                    .min((travel - elapsed).max(0.0))
+                    .min(elapsed.max(0.0));
+                let left = travel_position(video_width, width, elapsed + lead, travel);
                 // Nothing of a comment is drawn once its tail has crossed the
                 // left edge, which happens before its travel time runs out; a
                 // comment past its whole window is stale whichever edge it left.
@@ -1310,6 +1333,22 @@ pub(crate) fn set_device_scale(scale: f32) {
 pub(crate) fn device_scale() -> f32 {
     DEVICE_SCALE.with(std::cell::Cell::get)
 }
+
+/// How far ahead of the clock a repaint is drawn, in seconds.
+///
+/// A frame is composed now and shown on the next vsync, and the compositor may
+/// hold it one more swap, so a comment drawn where the clock puts it now is
+/// already a frame or two behind the picture it is laid over. Drawing it where
+/// it will be when it is shown is the motion compensation every video player
+/// does: the glyph is never resampled, only the position moves by the slice of
+/// a frame the picture spends waiting for the swap. A scroll is judged by how
+/// far it travels between two glances, so buying back even one swap is what
+/// stops it from reading as smeared.
+///
+/// The clock a comment is drawn from is read from the picture, so this lead is
+/// a pure position offset and not a second clock: pausing still parks every
+/// comment exactly where the video stopped.
+const PRESENT_LEAD_SECONDS: f32 = 0.016;
 
 /// Snap a logical coordinate onto the device-pixel grid.
 pub(crate) fn quantize(value: f32, device_scale: f32) -> f32 {
