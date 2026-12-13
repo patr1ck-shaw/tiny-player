@@ -52,6 +52,22 @@ pub(crate) struct DanmakuMatch {
     pub(crate) episode_id: i64,
     /// Human readable `anime - episode` label for the picker.
     pub(crate) title: String,
+    /// Which upstream site this candidate's comments come from (`dandanplay`,
+    /// `bilibili`, `tencent`, ...).
+    ///
+    /// A `danmu_api` install fans one title out over several sites, so a single
+    /// search can return the same episode from more than one source. Without
+    /// this field the picker showed one undifferentiated list and the user
+    /// could not tell — or choose — which site a candidate belonged to.
+    pub(crate) source: String,
+}
+
+impl DanmakuMatch {
+    /// Source label for display, or the empty string when the service did not
+    /// say which site the candidate came from.
+    pub(crate) fn source_label(&self) -> &str {
+        self.source.trim()
+    }
 }
 
 /// All comments for one playback, sorted by time and ready for rendering.

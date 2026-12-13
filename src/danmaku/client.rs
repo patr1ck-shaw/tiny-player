@@ -184,7 +184,28 @@ fn parse_match(entry: &Value) -> Option<DanmakuMatch> {
         (true, false) => episode_title.to_string(),
         (true, true) => episode_id.to_string(),
     };
-    Some(DanmakuMatch { episode_id, title })
+    // `danmu_api` names the upstream site in `type`; other builds spell the same
+    // thing `source` or `sourceName`. Accept all three, and an integer `type`
+    // (the dandanplay protocol uses a number) by stringifying it.
+    let source = ["type", "source", "sourceName"]
+        .iter()
+        .find_map(|key| entry.get(*key).and_then(Value::as_str))
+        .map(|value| value.trim().to_string())
+        .or_else(|| {
+            entry
+                .get("type")
+                .and_then(Value::as_i64)
+                .map(|kind| match kind {
+                    0 => "dandanplay".to_string(),
+                    other => other.to_string(),
+                })
+        })
+        .unwrap_or_default();
+    Some(DanmakuMatch {
+        episode_id,
+        title,
+        source,
+    })
 }
 
 fn parse_comment(entry: &Value) -> Option<DanmakuComment> {
@@ -276,7 +297,8 @@ mod tests {
             parse_match(&full),
             Some(DanmakuMatch {
                 episode_id: 7,
-                title: "Title - EP1".into()
+                title: "Title - EP1".into(),
+                source: String::new(),
             })
         );
         let bare = json!({ "episodeId": 9 });
@@ -284,9 +306,58 @@ mod tests {
             parse_match(&bare),
             Some(DanmakuMatch {
                 episode_id: 9,
-                title: "9".into()
+                title: "9".into(),
+                source: String::new(),
             })
         );
         assert!(parse_match(&json!({ "animeTitle": "no id" })).is_none());
+    }
+
+    #[test]
+    fn parses_the_upstream_source_of_a_candidate() {
+        // The three spellings `danmu_api` builds use, plus the numeric form of
+        // the dandanplay protocol.
+        for (key, value) in [
+            ("type", json!("bilibili")),
+            ("source", json!("bilibili")),
+            ("sourceName", json!("bilibili")),
+        ] {
+            let entry = json!({ "episodeId": 3, key: value });
+            assert_eq!(
+                parse_match(&entry).map(|matched| matched.source),
+                Some("bilibili".to_string()),
+                "{key} names the source"
+            );
+        }
+        let numeric = json!({ "episodeId": 3, "type": 0 });
+        assert_eq!(
+            parse_match(&numeric).map(|matched| matched.source),
+            Some("dandanplay".to_string()),
+            "type 0 is dandanplay itself"
+        );
+        let numeric_other = json!({ "episodeId": 3, "type": 2 });
+        assert_eq!(
+            parse_match(&numeric_other).map(|matched| matched.source),
+            Some("2".to_string())
+        );
+        // A service that does not report a source must not be mislabelled.
+        let bare = json!({ "episodeId": 3 });
+        assert_eq!(
+            parse_match(&bare).map(|matched| matched.source_label().to_string()),
+            Some(String::new())
+        );
+    }
+
+    #[test]
+    fn the_source_prefers_type_over_the_other_spellings() {
+        let entry = json!({
+            "episodeId": 3,
+            "type": "bilibili",
+            "source": "tencent",
+        });
+        assert_eq!(
+            parse_match(&entry).map(|matched| matched.source),
+            Some("bilibili".to_string())
+        );
     }
 }

@@ -9,7 +9,7 @@ use super::controls::{
     SUBTITLE_BACKGROUND_LABEL, SUBTITLE_OUTLINE_DESCRIPTION, SUBTITLE_OUTLINE_LABEL,
     SUBTITLE_SCALE_DESCRIPTION, SUBTITLE_SCALE_LABEL, SUBTITLE_TEXT_COLOR_DESCRIPTION,
     SUBTITLE_TEXT_COLOR_LABEL, USER_HARDWARE_DECODE_DESCRIPTION, app_language_selector,
-    danmaku_area_selector, danmaku_font_family_control, danmaku_font_scale_selector,
+    danmaku_area_selector, danmaku_font_family_selector, danmaku_font_scale_selector,
     danmaku_opacity_selector, danmaku_speed_selector, danmaku_text_control, danmaku_text_input,
     disk_cache_capacity_control, disk_cache_capacity_input, hardware_decode_selector,
     playback_log_location, settings_category_button, settings_sidebar,
@@ -52,7 +52,6 @@ pub(crate) struct UserSettingsDialogState {
     dropdown: Entity<DropdownState>,
     disk_cache_gib: Entity<Editor>,
     danmaku_endpoint: Entity<Editor>,
-    danmaku_font: Entity<Editor>,
     danmaku_token: Entity<Editor>,
     scroll_handle: ScrollHandle,
 }
@@ -72,13 +71,6 @@ impl UserSettingsDialogState {
             &danmaku.api_base,
             256,
             |this, input, cx| this.dispatch(SettingsIntent::DanmakuEndpoint(input), cx),
-            cx,
-        );
-        let danmaku_font = danmaku_text_input(
-            "Microsoft YaHei UI",
-            &danmaku.font_family,
-            160,
-            |this, input, cx| this.dispatch(SettingsIntent::DanmakuFontFamily(input), cx),
             cx,
         );
         let danmaku_token = danmaku_text_input(
@@ -104,7 +96,6 @@ impl UserSettingsDialogState {
                 cx,
             ),
             danmaku_endpoint,
-            danmaku_font,
             danmaku_token,
             dropdown: cx.new(DropdownState::new),
             scroll_handle: ScrollHandle::new(),
@@ -202,6 +193,10 @@ impl UserSettingsDialogState {
         self.dispatch(SettingsIntent::DanmakuSpeed(speed), cx);
     }
 
+    fn select_danmaku_font_family(&mut self, family: String, cx: &mut Context<Self>) {
+        self.dispatch(SettingsIntent::DanmakuFontFamily(family), cx);
+    }
+
     fn select_danmaku_font_scale(&mut self, scale: DanmakuFontScale, cx: &mut Context<Self>) {
         self.dispatch(SettingsIntent::DanmakuFontScale(scale), cx);
     }
@@ -253,6 +248,7 @@ impl UserSettingsDialogState {
         let danmaku_speed_dialog = cx.entity();
         let danmaku_scale_dialog = cx.entity();
         let danmaku_area_dialog = cx.entity();
+        let danmaku_font_dialog = cx.entity();
         let logging_enabled = self.controller.view_model().playback_debug_log;
         let danmaku_enabled = self.controller.view_model().danmaku.enabled;
         let content = div().flex().flex_col().min_w_0().pb_6().child(
@@ -491,7 +487,15 @@ impl UserSettingsDialogState {
                             "user-setting-danmaku-font",
                             DANMAKU_FONT_FAMILY_LABEL,
                             DANMAKU_FONT_FAMILY_DESCRIPTION,
-                            danmaku_font_family_control(self.danmaku_font.clone(), 180.0, cx),
+                            danmaku_font_family_selector(
+                                self.dropdown.clone(),
+                                &self.controller.view_model().danmaku.font_family,
+                                move |family, cx| {
+                                    danmaku_font_dialog.update(cx, |dialog, cx| {
+                                        dialog.select_danmaku_font_family(family, cx)
+                                    })
+                                },
+                            ),
                             cx,
                         ))
                         .child(setting_row(

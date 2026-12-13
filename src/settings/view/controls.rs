@@ -1,5 +1,7 @@
 //! Settings-specific selectors and layout.
-use crate::danmaku::{DanmakuArea, DanmakuFontScale, DanmakuOpacity, DanmakuSpeed};
+use crate::danmaku::{
+    DanmakuArea, DanmakuFontScale, DanmakuOpacity, DanmakuSpeed, FONT_FAMILIES, FontFamilyPreset,
+};
 use crate::media::{SubtitleBackground, SubtitleOutline, SubtitleTextColor, TrackLanguage};
 use crate::ui::{
     dropdown::{DropdownState, selector_row},
@@ -205,7 +207,7 @@ pub(crate) const DANMAKU_SPEED_DESCRIPTION: &str =
     "控制滚动弹幕从右侧进入、移动到左侧消失所需的时间。";
 pub(crate) const DANMAKU_FONT_FAMILY_LABEL: &str = "弹幕字体";
 pub(crate) const DANMAKU_FONT_FAMILY_DESCRIPTION: &str =
-    "字体族名称，例如 Microsoft YaHei UI、Source Han Sans SC；留空回落默认字体。";
+    "从已安装的中文字体中挑一个；播放界面的弹幕面板也能直接切换。";
 pub(crate) const DANMAKU_FONT_SCALE_LABEL: &str = "弹幕字号";
 pub(crate) const DANMAKU_FONT_SCALE_DESCRIPTION: &str =
     "按比例缩放弹幕文字大小，同时受播放窗口高度限制。";
@@ -241,12 +243,21 @@ pub(crate) fn danmaku_speed_selector(
     )
 }
 
-pub(crate) fn danmaku_font_family_control(
-    input: Entity<Editor>,
-    width: f32,
-    cx: &App,
+/// Font-family picker. `selector_row` needs a `Copy` value, so the dropdown
+/// carries the preset index and maps it back to the stored family name.
+pub(crate) fn danmaku_font_family_selector(
+    state: Entity<DropdownState>,
+    selected: &str,
+    on_select: impl Fn(String, &mut App) + 'static,
 ) -> impl IntoElement {
-    danmaku_text_control("danmaku-font-input", input, width, cx)
+    let items = FONT_FAMILIES.map(|family| (family.id, family.label, family.name));
+    selector_row(
+        ("danmaku-font-dropdown", DANMAKU_FONT_FAMILY_LABEL),
+        state,
+        items,
+        FONT_FAMILIES[FontFamilyPreset::index_of(selected)].name,
+        move |name, cx| on_select(name.to_string(), cx),
+    )
 }
 
 pub(crate) fn danmaku_font_scale_selector(

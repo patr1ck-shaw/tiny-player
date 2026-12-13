@@ -10,23 +10,30 @@ use super::danmaku_panel::{DANMAKU_PANEL_ID, DANMAKU_SEARCH_ID};
 use super::presentation::PlaybackOverlay;
 use super::test_support::playback_window;
 use super::*;
-use crate::danmaku::{DanmakuMatch, DanmakuSettings, DanmakuState, DanmakuTrack};
+use crate::danmaku::settings::{DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, FONT_SIZE_PRESETS};
+use crate::danmaku::{DanmakuMatch, DanmakuSettings, DanmakuState, DanmakuTrack, FONT_FAMILIES};
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 
 /// Three candidates, so a pick by index and a pick by id can be told apart.
+///
+/// The middle one comes from a second upstream site: that is what a real
+/// `danmu_api` returns when the same episode exists on more than one service.
 fn candidates() -> Vec<DanmakuMatch> {
     vec![
         DanmakuMatch {
             episode_id: 11,
             title: "A - 01".into(),
+            source: "dandanplay".into(),
         },
         DanmakuMatch {
             episode_id: 12,
             title: "A - 02".into(),
+            source: "bilibili".into(),
         },
         DanmakuMatch {
             episode_id: 13,
             title: "A - 03".into(),
+            source: String::new(),
         },
     ]
 }
@@ -95,6 +102,43 @@ fn overlay_hidden() -> DanmakuSettings {
         player_visible: false,
         ..DanmakuSettings::default()
     }
+}
+
+#[gpui::test]
+fn the_clear_button_in_the_search_box_is_clickable(cx: &mut TestAppContext) {
+    let (page, cx) = playback_window(cx);
+    open_panel(&page, cx);
+    let editor = page
+        .read_with(cx, |page, _| page.danmaku_editor.clone())
+        .expect("editor exists");
+    cx.update(|_window, cx| editor.update(cx, |editor, cx| editor.set_value("movie", cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        page.read_with(cx, |page, _| page.danmaku_query.clone()),
+        "movie",
+        "typing reaches the page before the clear is tried"
+    );
+
+    // The X is the editor's own suffix icon, and the search row paints a
+    // transparent focus layer around the field. When that layer was declared
+    // after the editor it covered the icon and this click did nothing, which
+    // is exactly the dead button a user reported.
+    let clear = cx
+        .debug_bounds("text-input-clear-button")
+        .expect("the X renders while the field has text");
+    cx.simulate_click(clear.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.value().to_string()),
+        "",
+        "the X empties the field"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.danmaku_query.clone()),
+        "",
+        "the page follows the cleared field"
+    );
 }
 
 #[gpui::test]
@@ -312,4 +356,96 @@ fn an_empty_track_still_reports_candidates(cx: &mut TestAppContext) {
         assert!(track.is_empty(), "an empty track is still a loaded track");
         assert_eq!(page.danmaku.matches().len(), 3);
     });
+}
+
+/// Click the centre of a debug selector. Panics where the element is missing so
+/// a layout regression shows up as "not rendered" instead of a silent no-op.
+fn click(page: &Entity<PlaybackPage>, selector: &'static str, cx: &mut VisualTestContext) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is rendered"));
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+    let _ = page;
+}
+
+#[gpui::test]
+fn every_candidate_names_the_site_it_came_from(cx: &mut TestAppContext) {
+    let (page, cx) = playback_window(cx);
+    load_candidates(&page, Some(11), cx);
+    open_panel(&page, cx);
+    // A candidate with a source is labelled; one without stays unlabelled
+    // instead of borrowing a neighbour's site.
+    assert!(
+        cx.debug_bounds("playback-danmaku-match-source-11")
+            .is_some(),
+        "the dandanplay candidate names its source"
+    );
+    assert!(
+        cx.debug_bounds("playback-danmaku-match-source-12")
+            .is_some(),
+        "the bilibili candidate names its source"
+    );
+    assert!(
+        cx.debug_bounds("playback-danmaku-match-source-13")
+            .is_none(),
+        "a candidate without a source shows no badge"
+    );
+    assert!(
+        cx.debug_bounds("playback-danmaku-sources").is_some(),
+        "the list header counts the sources"
+    );
+}
+
+#[gpui::test]
+fn the_font_row_picks_a_family_without_typing(cx: &mut TestAppContext) {
+    let (page, cx) = playback_window(cx);
+    apply(&page, overlay_shown(), cx);
+    open_panel(&page, cx);
+    // Every preset is offered as a pill; the default is the one marked active.
+    for preset in FONT_FAMILIES.iter() {
+        assert!(
+            cx.debug_bounds(preset.id).is_some(),
+            "{} must be offered",
+            preset.id
+        );
+    }
+    assert_eq!(
+        page.read_with(cx, |_, cx| DanmakuSettings::get(cx).font_family),
+        DEFAULT_FONT_FAMILY
+    );
+
+    click(&page, FONT_FAMILIES[2].id, cx);
+    assert_eq!(
+        page.read_with(cx, |_, cx| DanmakuSettings::get(cx).font_family),
+        FONT_FAMILIES[2].name,
+        "picking a pill stores its family"
+    );
+}
+
+#[gpui::test]
+fn the_font_size_stepper_cycles_the_presets(cx: &mut TestAppContext) {
+    let (page, cx) = playback_window(cx);
+    apply(&page, overlay_shown(), cx);
+    open_panel(&page, cx);
+    assert!(
+        (page.read_with(cx, |_, cx| DanmakuSettings::get(cx).font_size_px) - DEFAULT_FONT_SIZE_PX)
+            .abs()
+            < f32::EPSILON,
+        "the panel starts on the default preset"
+    );
+    click(&page, "playback-danmaku-size-up", cx);
+    assert!(
+        (page.read_with(cx, |_, cx| DanmakuSettings::get(cx).font_size_px) - FONT_SIZE_PRESETS[2])
+            .abs()
+            < f32::EPSILON,
+        "one step up from the default preset lands on the largest one"
+    );
+    click(&page, "playback-danmaku-size-up", cx);
+    assert!(
+        (page.read_with(cx, |_, cx| DanmakuSettings::get(cx).font_size_px) - FONT_SIZE_PRESETS[0])
+            .abs()
+            < f32::EPSILON,
+        "the presets wrap instead of stopping at the top"
+    );
 }

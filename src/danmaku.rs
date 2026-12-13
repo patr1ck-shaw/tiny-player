@@ -12,7 +12,8 @@ pub(crate) mod settings;
 
 pub(crate) use model::{DanmakuMatch, DanmakuTrack};
 pub(crate) use settings::{
-    DanmakuArea, DanmakuFontScale, DanmakuOpacity, DanmakuSettings, DanmakuSpeed,
+    DanmakuArea, DanmakuFontScale, DanmakuOpacity, DanmakuSettings, DanmakuSpeed, FONT_FAMILIES,
+    FontFamilyPreset,
 };
 
 use gpui::{App, Global};
@@ -46,6 +47,10 @@ impl DanmakuSettings {
 pub(crate) struct DanmakuState {
     track: Option<DanmakuTrack>,
     error: Option<String>,
+    /// Neutral explanation shown where an error would go ("a search found
+    /// candidates, pick one"), so a deliberate empty overlay is not mistaken
+    /// for a failure.
+    hint: Option<String>,
     loading: bool,
     /// Every episode the service matched, so the user can switch between them.
     matches: Vec<DanmakuMatch>,
@@ -109,6 +114,7 @@ impl DanmakuState {
         // The plan describes the comments that were just swapped out.
         self.plan.borrow_mut().clear();
         self.error = None;
+        self.hint = None;
         self.loading = false;
         self.matches.clear();
         self.selected = None;
@@ -119,6 +125,7 @@ impl DanmakuState {
         // The plan describes the comments that were just swapped out.
         self.plan.borrow_mut().clear();
         self.error = None;
+        self.hint = None;
         self.loading = true;
         self.matches.clear();
         self.selected = None;
@@ -144,6 +151,7 @@ impl DanmakuState {
         // The plan describes the comments that were just swapped out.
         self.plan.borrow_mut().clear();
         self.error = None;
+        self.hint = None;
         self.loading = false;
     }
 
@@ -158,6 +166,7 @@ impl DanmakuState {
         // The plan describes the comments that were just swapped out.
         self.plan.borrow_mut().clear();
         self.error = None;
+        self.hint = None;
         self.loading = false;
         self.matches = matches;
         self.selected = Some(selected);
@@ -185,6 +194,17 @@ impl DanmakuState {
         self.plan.borrow_mut().clear();
         self.error = Some(error);
         self.loading = false;
+        self.hint = None;
+    }
+
+    /// Say what the user should do next, without calling it a failure.
+    pub(crate) fn set_hint(&mut self, hint: String) {
+        self.error = None;
+        self.hint = Some(hint);
+    }
+
+    pub(crate) fn hint(&self) -> Option<&str> {
+        self.hint.as_deref()
     }
 }
 
@@ -212,10 +232,12 @@ mod tests {
             DanmakuMatch {
                 episode_id: 3,
                 title: "A - 1".into(),
+                source: String::new(),
             },
             DanmakuMatch {
                 episode_id: 4,
                 title: "A - 2".into(),
+                source: String::new(),
             },
         ];
         state.matches_loaded(matches.clone(), None);
@@ -225,5 +247,24 @@ mod tests {
         assert_eq!(state.selected(), Some(4));
         state.loaded(DanmakuTrack::default());
         assert_eq!(state.matches().len(), 2);
+    }
+
+    #[test]
+    fn a_hint_is_not_an_error_and_both_clear_together() {
+        let mut state = DanmakuState::default();
+        state.set_hint("pick one".into());
+        assert_eq!(state.hint(), Some("pick one"));
+        assert!(state.error().is_none());
+
+        // A real failure replaces the hint instead of leaving both on screen.
+        state.set_hint("pick one".into());
+        state.set_error("boom".into());
+        assert_eq!(state.error(), Some("boom"));
+        assert!(state.hint().is_none());
+
+        // Loading, loading a track and clearing all drop the hint with it.
+        state.set_hint("pick one".into());
+        state.begin_loading();
+        assert!(state.hint().is_none());
     }
 }

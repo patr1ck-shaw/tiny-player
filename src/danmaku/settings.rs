@@ -268,12 +268,35 @@ impl DanmakuSettings {
         self
     }
 
-    /// Step the pixel-based size used by the in-player panel. The preset is
-    /// re-derived afterwards so the two controls never disagree.
+    /// Step the pixel-based size used by the in-player panel through the
+    /// presets, wrapping around the ends so two buttons cover the whole range.
+    /// A size that is not a preset (typed in the settings window, or left over
+    /// from an older build) snaps one step in the pressed direction.
     pub(crate) fn stepping_font_size(mut self, up: bool) -> Self {
-        let step = if up { FONT_SIZE_STEP } else { -FONT_SIZE_STEP };
-        self.font_size_px = (self.font_size_px + step).clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX);
-        self.font_scale = FONT_SIZE_PRESETS
+        let presets = FONT_SIZE_PRESETS;
+        let found = presets
+            .iter()
+            .position(|preset| (*preset - self.font_size_px).abs() < f32::EPSILON);
+        self.font_size_px = match found {
+            Some(index) if up => presets[(index + 1) % presets.len()],
+            Some(index) => presets[(index + presets.len() - 1) % presets.len()],
+            // Below the presets both directions can only go up, so a value under
+            // the smallest preset lands on it rather than jumping to the largest.
+            None if self.font_size_px < presets[0] => presets[0],
+            None if up => presets
+                .iter()
+                .copied()
+                .find(|preset| *preset > self.font_size_px)
+                .unwrap_or(presets[0]),
+            None => presets
+                .iter()
+                .rev()
+                .copied()
+                .find(|preset| *preset < self.font_size_px)
+                .unwrap_or(presets[presets.len() - 1]),
+        };
+        self.font_size_px = self.font_size_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX);
+        self.font_scale = presets
             .iter()
             .position(|preset| (*preset - self.font_size_px).abs() < f32::EPSILON)
             .map(|index| DanmakuFontScale::ALL[index])
@@ -322,6 +345,32 @@ impl DanmakuSettings {
         self
     }
 
+    /// One step through the offered font families.
+    ///
+    /// The editor never steps: the panel and the settings window both pick a
+    /// family outright. This stays because it is the shortest statement of the
+    /// wrap-around rule the picker relies on, and the tests below pin it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn stepping_font_family(mut self, forward: bool) -> Self {
+        let all = FONT_FAMILIES;
+        let current = all
+            .iter()
+            .position(|family| family.name == self.font_family)
+            .or_else(|| {
+                all.iter()
+                    .position(|family| family.name == DEFAULT_FONT_FAMILY)
+            })
+            .unwrap_or(0);
+        let len = all.len();
+        let next = if forward {
+            (current + 1) % len
+        } else {
+            (current + len - 1) % len
+        };
+        self.font_family = all[next].name.to_string();
+        self
+    }
+
     /// Flip the player-local visibility flag without touching the master switch.
     pub(crate) fn toggling_player_visible(mut self) -> Self {
         self.player_visible = !self.player_visible;
@@ -362,7 +411,6 @@ pub(crate) const DEFAULT_MAX_LANES: usize = 24;
 
 /// Pixel sizes the in-player panel can switch between.
 pub(crate) const FONT_SIZE_PRESETS: [f32; 3] = [18.0, 22.0, 26.0];
-pub(crate) const FONT_SIZE_STEP: f32 = 2.0;
 pub(crate) const MIN_FONT_SIZE_PX: f32 = 12.0;
 pub(crate) const MAX_FONT_SIZE_PX: f32 = 48.0;
 pub(crate) const DEFAULT_FONT_SIZE_PX: f32 = 22.0;
@@ -371,9 +419,134 @@ pub(crate) const DEFAULT_FONT_SIZE_PX: f32 = 22.0;
 /// danmaku sizes than the compact application default.
 pub(crate) const DEFAULT_FONT_FAMILY: &str = "Microsoft YaHei UI";
 
+/// One selectable overlay face.
+pub(crate) struct FontFamilyPreset {
+    /// Stable id for the settings dropdown and the UI tests.
+    pub(crate) id: &'static str,
+    /// Family name handed to the text system.
+    pub(crate) name: &'static str,
+    /// Chinese label shown in the player panel and the settings list.
+    pub(crate) label: &'static str,
+}
+
+/// Faces offered by the settings dropdown and cycled by the in-player panel.
+///
+/// Ordered from the crispest to the most decorative: the first is the default.
+/// Family names are the ones Windows registers; a face that is not installed
+/// simply falls through to the system's CJK fallback, which is still readable,
+/// so the list does not have to be probed at start-up.
+pub(crate) const FONT_FAMILIES: [FontFamilyPreset; 7] = [
+    FontFamilyPreset {
+        id: "danmaku-font-yahei",
+        name: DEFAULT_FONT_FAMILY,
+        label: "微软雅黑",
+    },
+    FontFamilyPreset {
+        id: "danmaku-font-dengxian",
+        name: "DengXian",
+        label: "等线",
+    },
+    FontFamilyPreset {
+        id: "danmaku-font-notosans",
+        name: "Noto Sans SC",
+        label: "思源黑体",
+    },
+    FontFamilyPreset {
+        id: "danmaku-font-heiti",
+        name: "SimHei",
+        label: "黑体",
+    },
+    FontFamilyPreset {
+        id: "danmaku-font-songti",
+        name: "SimSun",
+        label: "宋体",
+    },
+    FontFamilyPreset {
+        id: "danmaku-font-kaiti",
+        name: "KaiTi",
+        label: "楷体",
+    },
+    FontFamilyPreset {
+        id: "danmaku-font-fangsong",
+        name: "FangSong",
+        label: "仿宋",
+    },
+];
+
+impl FontFamilyPreset {
+    /// Short label for a family name, falling back to the name itself so a
+    /// hand-typed face still shows something in the panel.
+    pub(crate) fn label_for(name: &str) -> &str {
+        FONT_FAMILIES
+            .iter()
+            .find(|family| family.name == name)
+            .map(|family| family.label)
+            .unwrap_or(name)
+    }
+
+    /// Index of `name` in [`FONT_FAMILIES`], or the default's index.
+    pub(crate) fn index_of(name: &str) -> usize {
+        FONT_FAMILIES
+            .iter()
+            .position(|family| family.name == name)
+            .unwrap_or(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stepping_the_font_family_visits_every_preset_and_wraps() {
+        let mut settings = DanmakuSettings::default();
+        assert_eq!(settings.font_family, DEFAULT_FONT_FAMILY);
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert(settings.font_family.clone());
+        for _ in 1..FONT_FAMILIES.len() {
+            settings = settings.stepping_font_family(true);
+            seen.insert(settings.font_family.clone());
+        }
+        assert_eq!(seen.len(), FONT_FAMILIES.len());
+        // One more step must come back around to the start.
+        assert_eq!(
+            settings.stepping_font_family(true).font_family,
+            DEFAULT_FONT_FAMILY
+        );
+        assert_eq!(
+            DanmakuSettings::default()
+                .stepping_font_family(false)
+                .font_family,
+            FONT_FAMILIES[FONT_FAMILIES.len() - 1].name
+        );
+    }
+
+    #[test]
+    fn stepping_from_a_typed_family_lands_on_the_default() {
+        let typed = DanmakuSettings {
+            font_family: "Comic Sans MS".into(),
+            ..DanmakuSettings::default()
+        };
+        assert_eq!(
+            typed.clone().stepping_font_family(true).font_family,
+            FONT_FAMILIES[1].name
+        );
+        assert_eq!(
+            typed.stepping_font_family(false).font_family,
+            FONT_FAMILIES[FONT_FAMILIES.len() - 1].name
+        );
+    }
+
+    #[test]
+    fn font_family_labels_fall_back_to_the_name() {
+        assert_eq!(FontFamilyPreset::label_for(DEFAULT_FONT_FAMILY), "微软雅黑");
+        assert_eq!(
+            FontFamilyPreset::label_for("Comic Sans MS"),
+            "Comic Sans MS"
+        );
+        assert_eq!(FontFamilyPreset::index_of("SimSun"), 4);
+        assert_eq!(FontFamilyPreset::index_of("Comic Sans MS"), 0);
+    }
 
     #[test]
     fn defaults_keep_danmaku_off() {
@@ -492,22 +665,53 @@ mod tests {
     }
 
     #[test]
-    fn font_size_steps_stop_at_the_ends() {
+    fn font_size_steps_cycle_through_the_presets() {
         let settings = DanmakuSettings::default();
         assert!(settings.clone().stepping_font_size(true).font_size_px > settings.font_size_px);
         assert!(settings.clone().stepping_font_size(false).font_size_px < settings.font_size_px);
-        let huge = DanmakuSettings {
-            font_size_px: MAX_FONT_SIZE_PX,
+        // The panel offers a preset list, so the ends wrap instead of stopping:
+        // every preset stays reachable from two buttons.
+        let top = DanmakuSettings {
+            font_size_px: FONT_SIZE_PRESETS[FONT_SIZE_PRESETS.len() - 1],
             ..DanmakuSettings::default()
         }
         .stepping_font_size(true);
-        assert!((huge.font_size_px - MAX_FONT_SIZE_PX).abs() < 0.01);
-        let tiny = DanmakuSettings {
-            font_size_px: MIN_FONT_SIZE_PX,
+        assert!((top.font_size_px - FONT_SIZE_PRESETS[0]).abs() < f32::EPSILON);
+        let bottom = DanmakuSettings {
+            font_size_px: FONT_SIZE_PRESETS[0],
             ..DanmakuSettings::default()
         }
         .stepping_font_size(false);
-        assert!((tiny.font_size_px - MIN_FONT_SIZE_PX).abs() < 0.01);
+        assert!(
+            (bottom.font_size_px - FONT_SIZE_PRESETS[FONT_SIZE_PRESETS.len() - 1]).abs()
+                < f32::EPSILON
+        );
+    }
+
+    #[test]
+    fn a_size_between_presets_snaps_in_the_pressed_direction() {
+        let between = DanmakuSettings {
+            font_size_px: 20.0,
+            ..DanmakuSettings::default()
+        };
+        assert!(
+            (between.clone().stepping_font_size(true).font_size_px - 22.0).abs() < f32::EPSILON
+        );
+        assert!(
+            (between.clone().stepping_font_size(false).font_size_px - 18.0).abs() < f32::EPSILON
+        );
+        let huge = DanmakuSettings {
+            font_size_px: 100.0,
+            ..DanmakuSettings::default()
+        }
+        .stepping_font_size(true);
+        assert!((huge.font_size_px - FONT_SIZE_PRESETS[0]).abs() < f32::EPSILON);
+        let tiny = DanmakuSettings {
+            font_size_px: 1.0,
+            ..DanmakuSettings::default()
+        }
+        .stepping_font_size(false);
+        assert!((tiny.font_size_px - FONT_SIZE_PRESETS[0]).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -549,7 +753,12 @@ mod tests {
             font_size_px: MIN_FONT_SIZE_PX,
             ..DanmakuSettings::default()
         };
-        assert!((minimum.stepping_font_size(false).font_size_px - MIN_FONT_SIZE_PX).abs() < 0.01);
+        // Below every preset the down step already sits at the floor, so it
+        // wraps to the smallest preset rather than staying put.
+        assert!(
+            (minimum.stepping_font_size(false).font_size_px - FONT_SIZE_PRESETS[0]).abs()
+                < f32::EPSILON
+        );
         let huge = DanmakuSettings {
             font_size_px: 1.0e9,
             ..DanmakuSettings::default()

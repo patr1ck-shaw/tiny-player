@@ -9,7 +9,7 @@
 
 use super::fullscreen::PLAYBACK_BACK_BUTTON_OFFSET_PX;
 use super::*;
-use crate::danmaku::{DanmakuMatch, DanmakuSettings};
+use crate::danmaku::{DanmakuMatch, DanmakuSettings, FONT_FAMILIES, FontFamilyPreset};
 use crate::ui::editor::{Editor, EditorEvent};
 use gpui::{AnyElement, App, Entity, MouseDownEvent, Window};
 
@@ -205,6 +205,7 @@ impl PlaybackPage {
                 DanmakuAdjust::FontSize,
                 cx,
             ))
+            .child(self.render_font_row(&settings, cx))
             .child(self.render_step_row(
                 "显示行数",
                 format!("{} 行", settings.lane_limit()),
@@ -254,6 +255,10 @@ impl PlaybackPage {
             ("正在匹配弹幕…".to_string(), false)
         } else if let Some(error) = self.danmaku.error() {
             (error.to_string(), true)
+        } else if let Some(hint) = self.danmaku.hint() {
+            // A search that found candidates but loaded nothing is a step to
+            // take, not a failure: keep the colour neutral.
+            (hint.to_string(), false)
         } else {
             match self.danmaku.track() {
                 Some(track) if track.is_empty() => ("这条视频没有弹幕".to_string(), false),
@@ -276,7 +281,7 @@ impl PlaybackPage {
                         "匹配到 {} 个候选，点下面任意一条载入弹幕",
                         self.danmaku.matches().len()
                     ),
-                    true,
+                    false,
                 ),
                 None => ("还没有匹配到弹幕".to_string(), false),
             }
@@ -298,11 +303,11 @@ impl PlaybackPage {
     fn render_danmaku_search_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = crate::theme::get(cx);
         let entity = cx.entity();
-        // The keyboard has to go back to the field whenever the user clicks it,
-        // because the playback page re-grabs focus for its own shortcuts. The
-        // hit layer below covers the field, and the two buttons next to it are
-        // re-focusing after their own click, so every path through this row
-        // leaves the caret in the box.
+        // Clicking the field hands the keyboard back to it, because the playback
+        // page re-grabs focus for its own shortcuts. The editor takes focus
+        // itself on a press, so this row must not put anything on top of it: a
+        // transparent `inset_0` layer used to cover the whole field and swallow
+        // the editor's own clear button along with every click on it.
         let focus_on_click = {
             let focus_page = entity.clone();
             move |_: &MouseDownEvent, window: &mut Window, cx: &mut App| {
@@ -324,22 +329,7 @@ impl PlaybackPage {
                     .px_2()
                     .relative()
                     .when_some(self.danmaku_editor.clone(), |this, editor| {
-                        let focus_page = entity.clone();
                         this.child(editor)
-                            // Transparent hit layer: the editor itself would
-                            // swallow the click without taking the keyboard.
-                            .child(
-                                div()
-                                    .id("playback-danmaku-search-hit")
-                                    .absolute()
-                                    .inset_0()
-                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        focus_page.update(cx, |page, cx| {
-                                            page.focus_danmaku_search(window, cx);
-                                        });
-                                    }),
-                            )
                     }),
             )
             .child(panel_button(
@@ -362,7 +352,7 @@ impl PlaybackPage {
     }
 
     fn render_danmaku_matches(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let matches = self.danmaku.matches();
+        let matches = self.danmaku.matches().to_vec();
         if matches.is_empty() {
             return None;
         }
@@ -381,7 +371,29 @@ impl PlaybackPage {
             let is_selected = selected == Some(candidate.episode_id);
             list = list.child(self.render_match_row(index, candidate, is_selected, cx));
         }
-        Some(list.into_any_element())
+        let mut container = div().flex().flex_col().gap_1();
+        let mut sources: Vec<&str> = matches
+            .iter()
+            .map(DanmakuMatch::source_label)
+            .filter(|source| !source.is_empty())
+            .collect();
+        sources.sort_unstable();
+        sources.dedup();
+        if !sources.is_empty() {
+            // With several upstream sites the list holds the same episode more
+            // than once, so the header says how many sites answered and each
+            // row says which one it is.
+            let summary = format!("{} 条候选，来自 {} 个来源", matches.len(), sources.len());
+            let muted = crate::theme::get(cx).muted_foreground;
+            container = container.child(
+                div()
+                    .debug_selector(|| "playback-danmaku-sources".to_string())
+                    .text_xs()
+                    .text_color(muted)
+                    .child(summary),
+            );
+        }
+        Some(container.child(list).into_any_element())
     }
 
     fn render_match_row(
@@ -395,6 +407,7 @@ impl PlaybackPage {
         let entity = cx.entity();
         let episode_id = candidate.episode_id;
         let title = candidate.title.clone();
+        let source = candidate.source_label().to_string();
         div()
             .id(("playback-danmaku-match", index))
             .debug_selector(move || format!("playback-danmaku-match-episode-{episode_id}"))
@@ -424,6 +437,20 @@ impl PlaybackPage {
                     .text_color(theme.muted_foreground)
                     .child(format!("#{index}")),
             )
+            .when(!source.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .debug_selector(move || {
+                            format!("playback-danmaku-match-source-{episode_id}")
+                        })
+                        .rounded_sm()
+                        .px_1()
+                        .bg(theme.element_selected_hover)
+                        .text_color(theme.muted_foreground)
+                        .child(source),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -475,6 +502,87 @@ impl PlaybackPage {
                     )
                     .child(step_button(entity, theme, adjust, true)),
             )
+            .into_any_element()
+    }
+
+    /// Font family row: a label, the current face, and every preset as a pill.
+    /// Picking instead of typing is the point: the family names the text system
+    /// accepts are a fixed list, and a typo used to mean a silent fallback.
+    fn render_font_row(&self, settings: &DanmakuSettings, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::get(cx);
+        let entity = cx.entity();
+        let current = settings.font_family.clone();
+        let mut presets = div().flex().flex_wrap().gap_1();
+        for preset in FONT_FAMILIES.iter() {
+            let selected = preset.name == current;
+            let id = preset.id;
+            let label = preset.label;
+            let family = preset.name.to_string();
+            let foreground = if selected {
+                theme.accent_text
+            } else {
+                theme.foreground
+            };
+            let background = if selected {
+                theme.element_selected
+            } else {
+                theme.input_background
+            };
+            let hover = theme.secondary_hover;
+            presets = presets.child(
+                div()
+                    .id(id)
+                    .debug_selector(move || id.to_string())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(22.0))
+                    .px_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(foreground)
+                    .bg(background)
+                    .hover(move |this| this.bg(hover))
+                    .on_mouse_down(MouseButton::Left, {
+                        let entity = entity.clone();
+                        move |_, _, cx: &mut App| {
+                            cx.stop_propagation();
+                            entity.update(cx, |page, cx| {
+                                page.adjust_danmaku(
+                                    |settings| DanmakuSettings {
+                                        font_family: family.clone(),
+                                        ..settings
+                                    },
+                                    cx,
+                                )
+                            });
+                        }
+                    })
+                    .child(label),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_xs()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_color(theme.muted_foreground).child("字体"))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_color(theme.foreground)
+                            .child(FontFamilyPreset::label_for(&current).to_string()),
+                    ),
+            )
+            .child(presets)
             .into_any_element()
     }
 }

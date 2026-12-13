@@ -16,13 +16,13 @@ use std::{
 };
 
 use gpui::{
-    App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    GlobalElementId, InteractiveElement, IntoElement, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render,
-    ShapedLine, SharedString, StatefulInteractiveElement, Style, Styled, Task, TextRun,
-    UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::FluentBuilder, px,
-    relative, size, svg,
+    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId,
+    InteractiveElement, IntoElement, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, ShapedLine,
+    SharedString, StatefulInteractiveElement, Style, Styled, Task, TextRun, UTF16Selection,
+    UnderlineStyle, Window, actions, div, fill, point, prelude::FluentBuilder, px, relative, size,
+    svg,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -690,13 +690,26 @@ impl Editor {
         cx.notify();
     }
 
-    fn clear_button(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// Press handler for the suffix icons, not `on_click`.
+    ///
+    /// The editor root already handles `on_mouse_down` to place the caret, so a
+    /// press that starts on a suffix icon has to be stopped here rather than
+    /// left to bubble: `on_click` only fires after a completed press/release
+    /// pair inside the same element, and a consumer of the downstream press can
+    /// swallow that pair. Taking the press directly is what makes the X work
+    /// inside a popover that stops propagation of its own.
+    fn clear_button(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         self.clear_value(cx);
         self.focus_handle.focus(window, cx);
     }
 
-    fn mask_toggle_button(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn mask_toggle_button(
+        &mut self,
+        _: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.stop_propagation();
         self.set_masked(!self.masked, cx);
         self.focus_handle.focus(window, cx);
@@ -1816,7 +1829,7 @@ impl Render for Editor {
                         px(16.0),
                         theme,
                     )
-                    .on_click(cx.listener(Self::mask_toggle_button)),
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::mask_toggle_button)),
                 )
             })
             .when(self.clearable && !self.content.is_empty(), |this| {
@@ -1827,7 +1840,7 @@ impl Render for Editor {
                         px(16.0),
                         theme,
                     )
-                    .on_click(cx.listener(Self::clear_button)),
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::clear_button)),
                 )
             })
     }

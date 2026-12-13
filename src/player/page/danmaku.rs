@@ -66,7 +66,7 @@ impl PlaybackPage {
             return;
         }
         if let Err(error) = &result {
-            tracing::warn!(target: "tiny_player::danmaku", %error, "danmaku load failed");
+            tracing::warn!(target: "tiny_player::danmaku", %error, "弹幕加载失败");
         }
         match result {
             Ok((track, matches)) => {
@@ -133,28 +133,31 @@ impl PlaybackPage {
         result: anyhow::Result<Vec<DanmakuMatch>>,
         cx: &mut Context<Self>,
     ) {
-        let live = token.is_current(&self.danmaku_request);
-        if !live || !self.danmaku_request.commit(token) {
+        if !token.is_current(&self.danmaku_request) || !self.danmaku_request.commit(token) {
             return;
         }
         if let Err(error) = &result {
-            tracing::warn!(target: "tiny_player::danmaku", %error, "danmaku search failed");
+            tracing::warn!(target: "tiny_player::danmaku", %error, "弹幕搜索失败");
         }
         match result {
             Ok(matches) => {
-                let first = matches.first().cloned();
-                // The search slot was committed above, so the nested fetch below
-                // starts its own request: `live` is what keeps the search result
-                // from painting the comments of a title the user already left.
+                // A manual search only fills the candidate list. Picking a row
+                // is what fetches comments, so typing a title no longer
+                // silently replaces the comments the user is watching with the
+                // service's first guess. The overlay keeps playing whatever it
+                // was already showing; `matches_loaded` marks nothing as in
+                // use, which is what the panel reads as "no pick yet".
+                let had_comments = !self
+                    .danmaku
+                    .track()
+                    .map(|track| track.is_empty())
+                    .unwrap_or(false);
                 self.danmaku.matches_loaded(matches, None);
-                if let Some(first) = first {
-                    // A search only lists candidates; the first one is fetched
-                    // so the overlay is not left "matched but empty" until the
-                    // user clicks a row. The candidates are read after they were
-                    // stored, so the list the fetch keeps is the fresh one.
-                    let candidates = self.danmaku.matches().to_vec();
-                    self.request_danmaku_track(first, candidates, cx, live);
-                    return;
+                if !had_comments {
+                    // Nothing was on screen, so an empty overlay would look
+                    // like a broken search: say what to do next instead.
+                    self.danmaku
+                        .set_hint("已匹配到候选，点一条开始加载弹幕".into());
                 }
             }
             Err(error) => self.danmaku.failed(format!("{error:#}")),
@@ -193,7 +196,7 @@ impl PlaybackPage {
         // hide/show relies on. `begin_loading` clears it, so it is handed to
         // the request and put back with the same pick marked as in use.
         let candidates = self.danmaku.matches().to_vec();
-        self.request_danmaku_track(matched, candidates, cx, true);
+        self.request_danmaku_track(matched, candidates, cx);
         cx.notify();
     }
 
@@ -204,7 +207,6 @@ impl PlaybackPage {
         matched: DanmakuMatch,
         candidates: Vec<DanmakuMatch>,
         cx: &mut Context<Self>,
-        live: bool,
     ) {
         let episode_id = matched.episode_id;
         let settings = DanmakuSettings::get(cx);
@@ -225,29 +227,22 @@ impl PlaybackPage {
             .replace(cx.spawn(async move |page, cx| {
                 let result = task.await;
                 page.update(cx, |page, cx| {
-                    page.finish_danmaku_selection(&token, episode_id, candidates, result, live, cx)
+                    page.finish_danmaku_selection(&token, episode_id, candidates, result, cx)
                 })
                 .ok();
             }));
         cx.notify();
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finish_danmaku_selection(
         &mut self,
         token: &RequestToken,
         episode_id: i64,
         candidates: Vec<DanmakuMatch>,
         result: anyhow::Result<crate::danmaku::DanmakuTrack>,
-        live: bool,
         cx: &mut Context<Self>,
     ) {
         if !token.is_current(&self.danmaku_request) || !self.danmaku_request.commit(token) {
-            return;
-        }
-        if !live {
-            // The title changed while the comments were being fetched: the
-            // result belongs to a search the user already replaced.
             return;
         }
         if let Err(error) = &result {
