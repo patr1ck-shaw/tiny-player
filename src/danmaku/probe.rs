@@ -77,7 +77,7 @@ pub(crate) fn surface_ok() {
 /// One comment's bitmap failed to build, and the comment was skipped.
 pub(crate) fn surface_failed(text: &str, font_px: f32, outline_px: f32, device_scale: f32) {
     let n = SURFACES_FAILED.fetch_add(1, Ordering::Relaxed);
-    if n < 8 {
+    if n < 4096 {
         tracing::warn!(
             target: "tiny_player::danmaku",
             text,
@@ -96,7 +96,7 @@ pub(crate) fn paint_ok() {
 
 pub(crate) fn paint_failed() {
     let n = PAINTS_FAILED.fetch_add(1, Ordering::Relaxed);
-    if n < 8 {
+    if n < 4096 {
         tracing::warn!(target: "tiny_player::danmaku", "scene rejected a danmaku blit");
     }
 }
