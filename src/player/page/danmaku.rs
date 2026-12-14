@@ -6,7 +6,9 @@
 
 use super::subtitles::local_video_viewport_bounds;
 use super::*;
-use crate::danmaku::{DanmakuMatch, DanmakuSettings, client::DanmakuRequest, overlay};
+use crate::danmaku::{
+    DanmakuMatch, DanmakuProbe, DanmakuSettings, client::DanmakuRequest, overlay, probe,
+};
 use crate::effects::RequestToken;
 use gpui::AnyElement;
 use std::time::Instant;
@@ -345,7 +347,7 @@ impl PlaybackPage {
     pub(super) fn render_danmaku_overlay(
         &self,
         window: &mut gpui::Window,
-        cx: &gpui::App,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let frame = match self.danmaku_frame(cx) {
             Some(frame) => frame,
@@ -383,22 +385,35 @@ impl PlaybackPage {
     /// clock and looks the rows up, which is what keeps a dense stretch at
     /// display rate. The height is part of it because the text is measured for
     /// the rows: a plan made for another font size reserves the wrong distance.
-    pub(super) fn danmaku_frame(&self, cx: &gpui::App) -> Option<overlay::DanmakuFrame> {
+    pub(super) fn danmaku_frame(&self, cx: &mut Context<Self>) -> Option<overlay::DanmakuFrame> {
         let settings = DanmakuSettings::get(cx);
         if !settings.overlay_visible() {
             return None;
         }
-        let timeline = self.session.timeline();
-        let position = timeline.position?;
-        let observed_video_bounds = self.presentation.frame.viewport_bounds;
-        let source_size = self.presentation.frame.source_size;
-        let bounds = observed_video_bounds
-            .zip(source_size)
-            .and_then(|(observed, source)| {
-                aspect_fit_bounds(local_video_viewport_bounds(observed), source)
-            });
-        let (width, height) =
-            bounds.map(|bounds| (f32::from(bounds.size.width), f32::from(bounds.size.height)))?;
+        // The letterboxed video rectangle is what the overlay draws into, so a
+        // layer that paints nothing while the track is loaded has to say which
+        // rectangle it was told to paint into: a viewport that never measured,
+        // a source size that never arrived, or a fit that collapsed to nothing
+        // all leave the same empty picture.
+        probe::geometry(
+            self.presentation
+                .frame
+                .viewport_bounds
+                .map(|bounds| (f32::from(bounds.size.width), f32::from(bounds.size.height))),
+            self.presentation
+                .frame
+                .source_size
+                .map(|size| (size.width, size.height)),
+        );
+        let paused = self.session.timeline().paused;
+        // The overlay clock runs in real time, so it has to be told how many
+        // playback seconds a real second covers. Without this a 2x playback left
+        // the comments half a second behind per second until the window they
+        // belong to was gone and the layer emptied out.
+        let rate = self.session.controls_view().rate;
+        let position = self.session.timeline().position?;
+        let bounds = self.fitted_video_bounds()?;
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
 
         // The clock lives in the page so every repaint advances the same one;
         // `RefCell` because a repaint only borrows the page immutably.
@@ -406,16 +421,18 @@ impl PlaybackPage {
         // The clock cannot see how much work a repaint is, only how often one
         // arrives: handing it what the last frame placed is what lets a heavy
         // stretch be told apart from a jittery one in the cadence readout.
+        let mut first_reason: Option<String> = None;
         let frame = self
             .danmaku
             .with_plan(width, height, &settings, |track, plan| {
-                overlay::frame(
+                let frame = overlay::frame(
                     track,
                     plan,
                     &mut clock,
                     overlay::FrameQuery {
                         position_seconds: position,
-                        paused: timeline.paused,
+                        paused,
+                        rate,
                         video_width: width,
                         video_height: height,
                         now: Instant::now(),
@@ -427,11 +444,18 @@ impl PlaybackPage {
                         }),
                     },
                     &settings,
-                )
+                );
+                // Why a loaded track can still paint nothing: one line per
+                // track, so the reason covers the comments that are on screen
+                // *now* rather than whichever one happened to be skipped first.
+                first_reason =
+                    probe::empty_reason(track, plan, frame.placed.len(), position, &settings);
+                frame
             })?;
         self.danmaku_placed.set(frame.placed.len());
         drop(clock);
-        Some(frame.with_bounds(bounds))
+        DanmakuProbe::set(cx, first_reason);
+        Some(frame.with_bounds(Some(bounds)))
     }
 
     /// Whether the overlay has anything left to animate this frame.

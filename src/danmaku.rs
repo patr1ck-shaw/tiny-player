@@ -23,6 +23,31 @@ use gpui::{App, Global};
 
 impl Global for DanmakuSettings {}
 
+/// Why the danmaku overlay paints nothing while a track is loaded.
+///
+/// Every condition between "the service handed back comments" and "a glyph
+/// lands in the picture" used to fail silently, which made a loaded track with
+/// an empty picture impossible to diagnose from the outside. The processor
+/// records the first reason a frame was empty and logs it once per change, so a
+/// report of an empty layer comes with the reason attached.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DanmakuProbe(Option<String>);
+
+impl Global for DanmakuProbe {}
+
+impl DanmakuProbe {
+    pub(crate) fn set(cx: &mut App, reason: Option<String>) {
+        let current = cx.try_global::<Self>().and_then(|probe| probe.0.clone());
+        if current == reason {
+            return;
+        }
+        if let Some(reason) = &reason {
+            tracing::warn!(target: "tiny_player::danmaku", reason, "弹幕图层为空");
+        }
+        cx.set_global(Self(reason));
+    }
+}
+
 impl DanmakuSettings {
     pub(crate) fn get(cx: &App) -> Self {
         cx.try_global::<Self>().cloned().unwrap_or_default()
@@ -107,6 +132,15 @@ impl DanmakuState {
         let mut plan = self.plan.borrow_mut();
         if !plan.covers(track, video_width, travel, lanes, font_size) {
             *plan = overlay::plan(track, settings, video_width, Some(video_height));
+            probe::plan_built(
+                track.len(),
+                plan.lane_rows(),
+                video_width,
+                video_height,
+                travel,
+                lanes,
+                font_size,
+            );
         }
         Some(draw(track, &plan))
     }

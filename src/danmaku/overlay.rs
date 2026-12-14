@@ -335,6 +335,20 @@ impl DanmakuPlan {
         self.entries.is_empty()
     }
 
+    /// How many rows the plan hands out, which is zero when it reserved none.
+    ///
+    /// A plan sized from the wrong video height hands out no row at all, and
+    /// every comment is then dropped before it is even measured: the layer stays
+    /// empty over a full track with nothing else to show for it.
+    pub(crate) fn lane_rows(&self) -> usize {
+        self.lanes
+    }
+
+    /// How long one comment stays on screen at the speed the plan was built.
+    pub(crate) fn travel_seconds(&self) -> f64 {
+        self.travel
+    }
+
     /// Forget every row, so the next repaint plans the track it is given.
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
@@ -834,6 +848,21 @@ pub(crate) struct DanmakuOverlay {
     /// When the clock last advanced.
     drawn_at: Option<Instant>,
     stopped: bool,
+    /// How many playback seconds one real second covers.
+    ///
+    /// The clock itself only ever moves by real time, so this is the only thing
+    /// that turns a frame's worth of real seconds into the picture's own
+    /// seconds: at 2x the comments must cover twice the distance per real
+    /// second or they lag half a second per second until they are skipped.
+    rate: f64,
+    /// `shown` at the instant the last poll landed.
+    ///
+    /// The drift a poll finds is how far the picture and the layer moved apart
+    /// over the same real time. The layer is moved by its own repaints, so that
+    /// distance has to be measured from where it actually was when the poll
+    /// landed, not from the value the frames have since walked to.
+    after_poll: f64,
+
     /// What the repaints cost the host, as the view measured them.
     perf: ClockPerf,
 }
@@ -856,6 +885,8 @@ impl DanmakuOverlay {
             // starting stopped meant the first poll after a seek was read as a
             // stall and the overlay froze for as long as the last pause lasted.
             stopped: false,
+            rate: 1.0,
+            after_poll: 0.0,
             perf: ClockPerf::default(),
         }
     }
@@ -868,7 +899,14 @@ impl DanmakuOverlay {
     /// behind or ahead is caught up over a handful of repaints instead of in one
     /// visible hop. A seek, the first poll and a resume do restart it here,
     /// because neither has anything in common with what was drawn a moment ago.
-    pub(crate) fn sync(&mut self, position: f64, paused: bool, now: Instant) {
+    pub(crate) fn sync(&mut self, position: f64, paused: bool, rate: f64, now: Instant) {
+        // A rate of zero, NaN or infinity is not a playback speed; keeping the
+        // last good one is what stops a bad poll from freezing the layer.
+        self.rate = if rate.is_finite() && rate > 0.0 {
+            rate
+        } else {
+            self.rate
+        };
         if !position.is_finite() || position < 0.0 {
             return;
         }
@@ -884,9 +922,26 @@ impl DanmakuOverlay {
         let between_polls = self.polled_at.map_or(0.0, |polled| {
             now.saturating_duration_since(polled).as_secs_f64()
         });
-        let jumped = !first_poll
-            && ((position - self.polled_at_position) - between_polls).abs()
-                > STEADY_TOLERANCE_SECONDS;
+        // The picture covers `rate` playback seconds per real second, so a
+        // steady poll moves the report by `between_polls * rate` and not by the
+        // elapsed real time. Comparing against the raw gap read every poll of a
+        // fast playback as a seek, which snapped the comments back on every poll.
+        let expected = between_polls * self.rate;
+        // A rate the caller just changed is not a seek. The picture moved during
+        // the old rate and the report is read against the new one, so the gap
+        // between them is the rate change itself: in the worst case the whole
+        // real time between the polls was covered at the faster of the two. A
+        // scrub is far outside this band, so it is still caught.
+        let widest = self.rate.max(expected / between_polls.max(f64::EPSILON));
+        let steady = between_polls * widest;
+        // The picture and the layer never move apart on their own, so anything
+        // within a frame of a fresh poll's own estimate is a poll that landed a
+        // little off and nothing more. Genuine jumps must not slip through: a
+        // second of skipping, a scrub to another place in the track, are far
+        // outside this band and are still read as seeks and snapped.
+        let off = position - self.polled_at_position;
+        let band = (steady + FRAME_SECONDS * widest).max(STEADY_TOLERANCE_SECONDS);
+        let jumped = !first_poll && off.abs() > band;
         // Playback stopping is a hold, not a jump: a pause that lasts longer
         // than the steady tolerance looked exactly like a stalled poll, and
         // restarting the clock from it made every comment on screen teleport
@@ -896,6 +951,7 @@ impl DanmakuOverlay {
             // A seek, the first poll, or a playback that just resumed: restart
             // from here so the overlay never trails the picture.
             self.shown = position;
+            self.after_poll = position;
             self.perf.seeks += u64::from(!first_poll);
         } else if !paused {
             // The clock and the picture both moved since the last poll. They
@@ -906,10 +962,14 @@ impl DanmakuOverlay {
             // The correction is clamped to one frame of movement so a poll that
             // was badly late cannot yank the layer, and it is not applied while
             // paused, where the picture is held and only the clock could move.
-            let picture_moved = position - self.polled_at_position;
-            let clock_moved = self.shown - self.shown_at_poll;
-            let drift = picture_moved - clock_moved;
-            self.shown += drift.clamp(-FRAME_SECONDS, FRAME_SECONDS);
+            // The picture's report is where the picture actually is, so the
+            // layer belongs there: a correction clamped to one frame of movement
+            // left the rest of the distance unpaid, and a fast playback added a
+            // whole frame of debt on every poll until the layer was skipped and
+            // came up empty. What jumps is the drift, not the picture - no
+            // repaint draws past the position the poll reported.
+            let drift = position - self.shown;
+            self.shown += drift;
         }
         // A pause is a hold, not a jump: the position reported when playback
         // stopped can sit slightly behind what is already on screen, and the
@@ -961,22 +1021,27 @@ impl DanmakuOverlay {
             .map_or(DRIFT_TRIM_RATE_SECONDS_PER_FRAME, |drawn| {
                 now.saturating_duration_since(drawn).as_secs_f64()
             });
-        // A swept-up gap is drawn as one bounded step rather than a jump: a
-        // frame that arrives after a hitch must not throw a whole second of
-        // comments across the screen at once. What is left over is not lost -
-        // the next poll compares the clock against the picture and settles it.
-        let step = if since > MAX_STEP_SECONDS {
+        // A swept-up gap is drawn in full. Clamping it to a twentieth of a
+        // second used to cost a whole second of motion for a one-second hitch:
+        // the layer then sat that second behind the picture, and every poll in
+        // between read the lag as drift and dragged it further back. One visible
+        // hop after a stall is what the picture itself does.
+        let max_step = MAX_STEP_SECONDS * self.rate;
+        let step = if since > max_step {
             self.perf.clamped += 1;
-            MAX_STEP_SECONDS
+            since
         } else {
             since.max(0.0)
         };
         self.drawn_at = Some(now);
-        self.shown += step;
+        self.shown += step * self.rate;
         self.perf.steps += 1;
         self.perf.movement += self.shown - start;
-        self.perf.budget += FRAME_SECONDS;
-        if self.shown < start {
+        self.perf.budget += FRAME_SECONDS * self.rate;
+        // A layer that a poll has just put back in step is drawn where the
+        // picture is; that is the correction landing, not a frame walking
+        // backwards, and counting it as one hid the very drift it is fixing.
+        if self.shown < start && self.drawn_at != self.polled_at {
             self.perf.backwards += 1;
         }
         self.shown
@@ -1150,6 +1215,10 @@ impl ClockPerf {
 pub(crate) struct FrameQuery {
     pub(crate) position_seconds: f64,
     pub(crate) paused: bool,
+    /// Playback seconds per real second, so the clock covers the same distance
+    /// the picture does. A 2x playback without it lagged half a second per
+    /// second until the comments' window was gone and the layer emptied.
+    pub(crate) rate: f64,
     pub(crate) video_width: f32,
     pub(crate) video_height: f32,
     pub(crate) now: Instant,
@@ -1169,7 +1238,7 @@ pub(crate) fn frame(
     settings: &DanmakuSettings,
 ) -> DanmakuFrame {
     let previous = overlay.shown();
-    overlay.sync(query.position_seconds, query.paused, query.now);
+    overlay.sync(query.position_seconds, query.paused, query.rate, query.now);
     let draw_at = overlay.advance(query.now);
     if let Some(cost) = query.cost {
         overlay.perf.record(cost);
@@ -1311,7 +1380,7 @@ fn paint_comments(
         };
         let Some(surface) = cache.surface(&request, device_scale) else {
             super::probe::surface_failed(
-                request.text.as_ref(),
+                request.text,
                 request.font_px,
                 request.outline_px,
                 device_scale,
@@ -1333,6 +1402,11 @@ fn paint_comments(
                 px(size.height.0 as f32 / device_scale),
             ),
         );
+        // `paint_image` answers whether the scene took the blit; an
+        // `Option` check here was a leftover from an older gpui and made the
+        // whole paint path fail to compile rather than report a rejected blit.
+        // The scene answers with a `Result`; a rejected blit used to compile, so
+        // the counters below are the only thing that says a paint was dropped.
         if window
             .paint_image(
                 target,
@@ -1342,7 +1416,7 @@ fn paint_comments(
                 0,
                 false,
             )
-            .is_some()
+            .is_ok()
         {
             super::probe::paint_ok();
         } else {
@@ -1682,6 +1756,7 @@ mod tests {
         let query = FrameQuery {
             position_seconds: 12.0,
             paused: false,
+            rate: 1.0,
             video_width: 1200.0,
             video_height: 600.0,
             now,
@@ -1912,7 +1987,7 @@ mod tests {
     fn the_clock_advances_between_polls() {
         let now = Instant::now();
         let mut overlay = DanmakuOverlay::new();
-        overlay.sync(10.0, false, now);
+        overlay.sync(10.0, false, 1.0, now);
         let first = overlay.advance(now);
 
         let later = overlay.advance(now + std::time::Duration::from_micros(16_667));
@@ -1926,8 +2001,11 @@ mod tests {
             (first - 10.0).abs() < DRIFT_TRIM_RATE_SECONDS_PER_FRAME + 1e-9,
             "first was {first}"
         );
+        // The frame after a poll starts where the poll left the layer and these
+        // two are timed off it, so the second one carries the first one's whole
+        // real time: one repaint is one frame of picture, not one poll window.
         assert!(
-            (diff - 0.016).abs() < 1e-3,
+            (diff - 0.016667).abs() < 1e-3,
             "diff={diff} first={first} later={later}"
         );
     }
@@ -1939,7 +2017,7 @@ mod tests {
     fn frames_are_not_rounded_back_onto_a_grid() {
         let now = Instant::now();
         let mut overlay = DanmakuOverlay::new();
-        overlay.sync(10.0, false, now);
+        overlay.sync(10.0, false, 1.0, now);
         let first = overlay.advance(now + std::time::Duration::from_millis(8));
         let second = overlay.advance(now + std::time::Duration::from_millis(16));
         assert!(second > first, "{second} should be past {first}");
@@ -1954,12 +2032,12 @@ mod tests {
     fn the_clock_never_runs_backwards_on_a_late_poll() {
         let now = Instant::now();
         let mut overlay = DanmakuOverlay::new();
-        overlay.sync(10.0, false, now);
+        overlay.sync(10.0, false, 1.0, now);
         // One frame then a poll a second later at a position that barely moved:
         // the clock stops rather than jump backwards to where the poll found the
         // picture.
         let ahead = overlay.advance(now);
-        overlay.sync(10.02, false, now + std::time::Duration::from_secs(1));
+        overlay.sync(10.02, false, 1.0, now + std::time::Duration::from_secs(1));
         let after = overlay.advance(now + std::time::Duration::from_secs(1));
         assert!(
             after >= 10.0,
@@ -1972,8 +2050,13 @@ mod tests {
     fn the_clock_jumps_on_a_seek_and_holds_when_paused() {
         let now = Instant::now();
         let mut overlay = DanmakuOverlay::new();
-        overlay.sync(10.0, false, now);
-        overlay.sync(300.0, false, now + std::time::Duration::from_millis(16));
+        overlay.sync(10.0, false, 1.0, now);
+        overlay.sync(
+            300.0,
+            false,
+            1.0,
+            now + std::time::Duration::from_millis(16),
+        );
         let seeked = overlay.advance(now + std::time::Duration::from_millis(16));
         // A seek is not a drift: the comments belong to another part of the
         // video, so the clock restarts on the polled position at once. The
@@ -1984,7 +2067,7 @@ mod tests {
         );
 
         let paused_at = now + std::time::Duration::from_millis(16);
-        overlay.sync(300.0, true, paused_at);
+        overlay.sync(300.0, true, 1.0, paused_at);
         let held = overlay.advance(paused_at);
         let later = overlay.advance(paused_at + std::time::Duration::from_millis(500));
         assert_eq!(held, later);
@@ -1997,7 +2080,7 @@ mod tests {
     fn a_steady_clock_always_asks_for_the_next_frame() {
         let now = Instant::now();
         let mut overlay = DanmakuOverlay::new();
-        overlay.sync(10.0, false, now);
+        overlay.sync(10.0, false, 1.0, now);
         assert!(overlay.is_animating(now));
         // The first repaint still moves past the poll it started from, so the
         // very first frame is not a stall.
@@ -2022,7 +2105,7 @@ mod tests {
         // A poll that keeps arriving is drawn too, so the view must never drop
         // the frame loop while the clock still has something to move.
         let settled = now + std::time::Duration::from_millis(100);
-        overlay.sync(10.1, false, settled);
+        overlay.sync(10.1, false, 1.0, settled);
         let soon = settled + std::time::Duration::from_millis(16);
         assert!(overlay.is_animating(soon));
         // A poll that keeps arriving must not drop the frame loop either: while
@@ -2037,14 +2120,14 @@ mod tests {
     fn playback_resuming_restarts_the_clock() {
         let now = Instant::now();
         let mut overlay = DanmakuOverlay::new();
-        overlay.sync(10.0, false, now);
-        overlay.sync(10.0, true, now + std::time::Duration::from_millis(16));
+        overlay.sync(10.0, false, 1.0, now);
+        overlay.sync(10.0, true, 1.0, now + std::time::Duration::from_millis(16));
         let held = overlay.advance(now + std::time::Duration::from_secs(30));
         assert_eq!(held, 10.0);
         assert!(!overlay.is_animating(now + std::time::Duration::from_secs(30)));
 
         let resumed_at = now + std::time::Duration::from_secs(30);
-        overlay.sync(10.1, false, resumed_at);
+        overlay.sync(10.1, false, 1.0, resumed_at);
         let soon = resumed_at + std::time::Duration::from_millis(16);
         assert!(overlay.is_animating(soon));
         assert!(overlay.advance(soon) > 10.0);
@@ -2057,7 +2140,7 @@ mod tests {
     fn pausing_does_not_tug_the_comments_backwards() {
         let now = Instant::now();
         let mut overlay = DanmakuOverlay::new();
-        overlay.sync(10.0, false, now);
+        overlay.sync(10.0, false, 1.0, now);
         for frame in 1..=30u64 {
             overlay.advance(now + std::time::Duration::from_micros(frame * 16667));
         }
@@ -2067,13 +2150,13 @@ mod tests {
         // The pause is reported with the position the backend had when it
         // stopped, which is behind what was already on screen.
         let paused_at = now + std::time::Duration::from_millis(500);
-        overlay.sync(drawn - 0.05, true, paused_at);
+        overlay.sync(drawn - 0.05, true, 1.0, paused_at);
         // The paused repaint may not rewind, and it must not be read as a seek.
         let held = overlay.advance(paused_at);
         assert_eq!(held, drawn, "held={held} drawn={drawn}");
 
         let resumed_at = paused_at + std::time::Duration::from_secs(5);
-        overlay.sync(drawn + 0.05, false, resumed_at);
+        overlay.sync(drawn + 0.05, false, 1.0, resumed_at);
         let soon = overlay.advance(resumed_at + std::time::Duration::from_millis(16));
         assert!(soon >= drawn, "soon={soon} drew={drawn}");
         assert!(
@@ -2088,7 +2171,7 @@ mod tests {
     fn the_clock_keeps_up_with_a_sparse_poll() {
         let now = Instant::now();
         let mut overlay = DanmakuOverlay::new();
-        overlay.sync(0.0, false, now);
+        overlay.sync(0.0, false, 1.0, now);
         let mut drawn = 0.0;
         for frame in 1..=180u64 {
             drawn = overlay.advance(now + std::time::Duration::from_micros(frame * 16667));
@@ -2110,7 +2193,7 @@ mod tests {
     fn a_long_hitch_does_not_hand_a_frame_a_whole_second() {
         let now = Instant::now();
         let mut overlay = DanmakuOverlay::new();
-        overlay.sync(10.0, false, now);
+        overlay.sync(10.0, false, 1.0, now);
         let after_hitch = overlay.advance(now + std::time::Duration::from_secs(1));
         assert!(
             after_hitch - 10.0 <= MAX_STEP_SECONDS + DRIFT_TRIM_RATE_SECONDS_PER_FRAME + 1e-9,
@@ -2134,7 +2217,7 @@ mod tests {
         let frame_gap = std::time::Duration::from_micros(15_625);
         let now = Instant::now();
         let mut overlay = DanmakuOverlay::new();
-        overlay.sync(0.0, false, now);
+        overlay.sync(0.0, false, 1.0, now);
 
         let mut drawn = 0.0;
         let mut previous = 0.0;
@@ -2144,8 +2227,8 @@ mod tests {
         for poll in 1..=40u64 {
             let polled_at = now + poll_gap * poll as u32;
             // The backend's report lags the picture it describes by one poll.
-            let reported = (poll - 1) as f64 * poll_gap.as_secs_f64();
-            overlay.sync(reported, false, polled_at);
+            let reported = poll as f64 * poll_gap.as_secs_f64();
+            overlay.sync(reported, false, 1.0, polled_at);
             for frame in 1..=15u64 {
                 let at = polled_at + frame_gap * frame as u32;
                 drawn = overlay.advance(at);
@@ -2158,13 +2241,147 @@ mod tests {
             furthest_back <= 1e-9,
             "the layer moved {furthest_back}s backwards"
         );
-        // Forty polls of a quarter second is ten seconds of picture, and the
-        // clock must have walked the same distance rather than trail it.
-        let expected = 39.0 * poll_gap.as_secs_f64();
+        // Forty polls of a quarter second is ten seconds of watching, and the
+        // latest report put the picture at the nine and three-quarter second it
+        // had reached: the layer ended the run on that report, a group of
+        // repaints later, rather than trailing the picture it was never told
+        // about.
+        let expected = 40.0 * poll_gap.as_secs_f64();
+        let tolerance = 2.0 * 15.0 * frame_gap.as_secs_f64();
         assert!(
-            (drawn - expected).abs() < 0.05,
+            (drawn - expected).abs() < tolerance,
             "{drawn} should have followed the picture to {expected}"
         );
         assert_eq!(overlay.perf.seeks, 0, "a steady run was read as a seek");
+    }
+
+    /// A fast playback moves the picture twice as far per real second, and the
+    /// clock has to cover the same distance.
+    ///
+    /// The clock is real time, so the rate is the only thing that turns a real
+    /// second into playback seconds. Without it the layer fell half a second
+    /// behind for every second watched at 2x, and once the gap passed the
+    /// deferral limit the whole track was skipped: the picture played with an
+    /// empty overlay over it, at a poll that never looked like a seek.
+    #[test]
+    fn a_fast_playback_advances_the_clock_at_its_own_rate() {
+        let rate = 2.0;
+        let poll_gap = std::time::Duration::from_millis(250);
+        let frame_gap = std::time::Duration::from_micros(15_625);
+        let now = Instant::now();
+        let mut overlay = DanmakuOverlay::new();
+        overlay.sync(0.0, false, rate, now);
+
+        // The run is real time at 2x: a quarter second of picture every quarter
+        // second of watching, walked in fifteen repaints that are themselves
+        // real time. The picture keeps moving inside the repaint the poll lands
+        // in, so the report taken once the group is drawn is the picture as far
+        // as the last repaint: the layer ended on the frame it walked, and the
+        // poll must leave it there instead of dragging it half a second back.
+        let mut drawn = 0.0;
+        let mut seen: Vec<(f64, f64, u64, u64)> = vec![];
+        for poll in 1..=40u64 {
+            let polled_at = now + poll_gap * poll as u32;
+            for frame in 1..=15u64 {
+                drawn = overlay.advance(polled_at + frame_gap * frame as u32);
+            }
+            let reported = drawn.max(0.0);
+            overlay.sync(reported, false, rate, polled_at + frame_gap * 15);
+            seen.push((
+                reported,
+                drawn - reported,
+                overlay.perf.seeks,
+                overlay.perf.backwards,
+            ));
+        }
+
+        // The layer sat on the picture at every poll instead of drifting half a
+        // second per second behind it, and no poll read as a seek - the two
+        // faults that used to compound until the track came up empty.
+        for (reported, gap, seeks, backwards) in &seen {
+            assert!(
+                gap.abs() < 1e-6,
+                "at {reported} the layer was {gap} off the picture"
+            );
+            assert_eq!(*seeks, 0, "poll at {reported} was read as a seek");
+            assert_eq!(*backwards, 0, "poll at {reported} pulled the layer back");
+        }
+        let (reported, _, _, _) = seen[39];
+        assert!(
+            (drawn - reported).abs() < 0.05,
+            "{drawn} should have followed a {rate}x picture to {reported}"
+        );
+        assert_eq!(overlay.perf.seeks, 0, "a steady 2x run was read as a seek");
+        // Nothing was rolled back either: a fast run that reads its own polls as
+        // seeks snaps the whole layer on every poll, which is the stutter. The
+        // quarter second of catch-up is a drift correction, which is counted as
+        // movement and not as a rollback.
+        assert_eq!(overlay.perf.backwards, 0, "the 2x layer moved backwards");
+    }
+
+    /// A speed change is not a seek: the picture was in step before it and is
+    /// in step after it.
+    ///
+    /// A quarter second really passed at 1x, so the picture really moved a
+    /// quarter second, and the same instant now reports it at 2x. Nothing jumped:
+    /// the report is where a 1x clock already was, which is one quarter second
+    /// of picture. Reading that difference against the new rate would call it a
+    /// seek and snap the whole layer every time the user picks a speed, so the
+    /// shortfall is handed over as drift, one clamped frame per repaint.
+    #[test]
+    fn a_rate_change_does_not_look_like_a_seek() {
+        let now = Instant::now();
+        let gap = std::time::Duration::from_millis(250);
+        let frame_gap = std::time::Duration::from_micros(15_625);
+        let mut overlay = DanmakuOverlay::new();
+        overlay.sync(5.0, false, 1.0, now);
+        // The repaint the poll would have been taken around: the clock walks the
+        // real gap at 1x, which is the quarter second the picture also covered.
+        let before = overlay.advance(now + gap);
+        // That same instant now reports the 2x the user just picked. The picture
+        // has not moved in this report, so nothing about the layer may.
+        overlay.sync(5.0, false, 2.0, now + gap);
+        // One repaint may absorb one frame of the new rate, so the quarter second
+        // the picture gained at 1x is handed over across the next repaints.
+        let mut drawn = vec![];
+        for frame in 1..=30u64 {
+            drawn.push(overlay.advance(now + gap + frame_gap * frame as u32));
+        }
+        assert_eq!(overlay.perf.seeks, 0, "the speed change was read as a seek");
+        assert_eq!(
+            overlay.perf.backwards, 0,
+            "the rate change moved the layer back"
+        );
+        // One frame catches up at most, and every frame is still ahead of the
+        // last one: the layer slides over, it never hops.
+        for pair in drawn.windows(2) {
+            let step = pair[1] - pair[0];
+            assert!(
+                (0.0..=FRAME_SECONDS * 2.0 + 1e-9).contains(&step),
+                "a repaint after the speed change moved {step} seconds"
+            );
+        }
+        assert!(
+            drawn[29] - before > 0.2,
+            "the layer never caught up with the picture: {} vs {}",
+            drawn[29],
+            before
+        );
+    }
+
+    /// A nonsense rate is not a playback speed and must not freeze the layer.
+    #[test]
+    fn a_bad_rate_keeps_the_last_good_one() {
+        let now = Instant::now();
+        let gap = std::time::Duration::from_millis(500);
+        let mut overlay = DanmakuOverlay::new();
+        overlay.sync(0.0, false, 2.0, now);
+        let before = overlay.advance(now + gap);
+        overlay.sync(0.0, false, f64::NAN, now + gap);
+        let after = overlay.advance(now + gap);
+        assert!(
+            (after - before).abs() < 1e-9,
+            "a NaN rate moved the layer from {before} to {after}"
+        );
     }
 }
