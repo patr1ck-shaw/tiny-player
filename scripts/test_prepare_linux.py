@@ -1,4 +1,5 @@
 import importlib.util
+import os
 from pathlib import Path
 import tempfile
 import tomllib
@@ -12,6 +13,11 @@ SPEC.loader.exec_module(prepare)
 
 class LinuxPreparationTests(unittest.TestCase):
     def test_cargo_uses_matching_headers_and_runtime_with_existing_search_paths(self):
+        # os.pathsep keeps the assertion honest on Windows while the CI runner,
+        # which is where this helper actually runs, stays on ':'. The two values
+        # are built the way cargo_config builds them, prefix / relative, because
+        # a Windows host turns what looks like an absolute POSIX path into a
+        # backslash path when it concatenates.
         prefix = Path('/tmp/Linux development "测试🎬"/prefix')
         config = tomllib.loads(prepare.cargo_config(prefix, {
             "PKG_CONFIG_PATH": "/other/lib/pkgconfig",
@@ -19,13 +25,14 @@ class LinuxPreparationTests(unittest.TestCase):
         }))
         environment = config["env"]
         self.assertEqual(environment["PKG_CONFIG_PATH"], {
-            "value": f"{prefix}/lib/pkgconfig:/other/lib/pkgconfig", "force": True,
+            "value": os.pathsep.join([str(prefix / "lib/pkgconfig"), "/other/lib/pkgconfig"]),
+            "force": True,
         })
         self.assertEqual(environment["LD_LIBRARY_PATH"], {
-            "value": f"{prefix}/lib:/other/lib", "force": True,
+            "value": os.pathsep.join([str(prefix / "lib"), "/other/lib"]), "force": True,
         })
         self.assertEqual(environment["TINY_LIBPLACEBO_LIB_DIR"], {
-            "value": f"{prefix}/lib", "force": True,
+            "value": str(prefix / "lib"), "force": True,
         })
 
     def test_preparation_preserves_unrelated_cargo_configuration(self):
