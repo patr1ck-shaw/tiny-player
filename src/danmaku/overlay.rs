@@ -1211,6 +1211,7 @@ pub(crate) fn render(
     settings: &DanmakuSettings,
     device_scale: f32,
 ) -> AnyElement {
+    super::probe::frame(placed.len(), settings.overlay_visible());
     if !settings.overlay_visible() || placed.is_empty() {
         return div()
             .id("playback-danmaku-overlay-empty")
@@ -1243,6 +1244,7 @@ pub(crate) fn render(
             move |_, _, _| placed
         },
         move |bounds, prepared, window, cx| {
+            super::probe::prepared_empty_guard(&prepared);
             paint_comments(
                 window, cx, bounds, &prepared, font_size, &settings, alpha, outline_px,
             );
@@ -1308,8 +1310,15 @@ fn paint_comments(
             ring_rgb: RING_COLOR_RGB8,
         };
         let Some(surface) = cache.surface(&request, device_scale) else {
+            super::probe::surface_failed(
+                request.text.as_ref(),
+                request.font_px,
+                request.outline_px,
+                device_scale,
+            );
             continue;
         };
+        super::probe::surface_ok();
         // GPUI snaps image bounds to whole device pixels before handing them to
         // the frame composition, so the bitmap is placed at the pixel the layout
         // put it on and never resampled.
@@ -1324,14 +1333,21 @@ fn paint_comments(
                 px(size.height.0 as f32 / device_scale),
             ),
         );
-        _ = window.paint_image(
-            target,
-            Bounds::new(point(px(0.0), px(0.0)), target.size),
-            gpui::Corners::default(),
-            surface.image.clone(),
-            0,
-            false,
-        );
+        if window
+            .paint_image(
+                target,
+                Bounds::new(point(px(0.0), px(0.0)), target.size),
+                gpui::Corners::default(),
+                surface.image.clone(),
+                0,
+                false,
+            )
+            .is_some()
+        {
+            super::probe::paint_ok();
+        } else {
+            super::probe::paint_failed();
+        }
     }
 }
 

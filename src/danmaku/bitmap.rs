@@ -275,7 +275,13 @@ impl BitmapCache {
         let font_px = size_q as f32 / 4.0;
         let scale = scale_q as f32 / 4.0;
         let (face_id, face_data) = {
-            let face = self.fonts.face(request.family)?;
+            let face = match self.fonts.face(request.family) {
+                Some(face) => face,
+                None => {
+                    super::probe::font_miss(request.family);
+                    return None;
+                }
+            };
             (face.id, Arc::clone(&face.data))
         };
         let parsed = ttf_parser::Face::parse(face_data.as_ref().as_ref(), 0).ok()?;
@@ -339,6 +345,23 @@ impl BitmapCache {
                 baseline,
                 (r, g, b),
                 request.alpha,
+            );
+        }
+
+        if !pixmap.pixels().iter().any(|p| p.alpha() != 0) {
+            super::probe::surface_none();
+            tracing::warn!(
+                target: "tiny_player::danmaku",
+                font_px,
+                scale,
+                outline,
+                advance,
+                ascender,
+                descender,
+                width,
+                height,
+                text = ?request.text,
+                "comment surface has no opaque pixels"
             );
         }
 
@@ -407,7 +430,36 @@ fn raster_glyph(
         };
         parsed.outline_glyph(ttf_parser::GlyphId(glyph), &mut sink)?;
     }
-    let path = builder.finish()?;
+    let Some(path) = builder.finish() else {
+        super::probe::glyph_none();
+        tracing::warn!(
+            target: "tiny_player::danmaku",
+            glyph,
+            size_q,
+            "glyph path came back empty"
+        );
+        return None;
+    };
+    if path.is_empty() {
+        super::probe::glyph_none();
+        tracing::warn!(
+            target: "tiny_player::danmaku",
+            glyph,
+            size_q,
+            "glyph path is empty"
+        );
+        return None;
+    }
+    if !path.bounds().width().is_finite() || !path.bounds().height().is_finite() {
+        super::probe::glyph_none();
+        tracing::warn!(
+            target: "tiny_player::danmaku",
+            glyph,
+            size_q,
+            "glyph path has no finite bounds"
+        );
+        return None;
+    }
 
     let bounds = path.bounds();
     let pad = outline as f32;
@@ -431,6 +483,20 @@ fn raster_glyph(
     );
 
     let mut coverage: Vec<u8> = pixmap.pixels().iter().map(|p| p.alpha()).collect();
+    if !coverage.iter().any(|c| *c != 0) {
+        super::probe::mask_empty();
+        tracing::warn!(
+            target: "tiny_player::danmaku",
+            glyph,
+            size_q,
+            outline,
+            scale_q,
+            em,
+            width,
+            height,
+            "glyph mask is empty"
+        );
+    }
     if outline > 0 {
         coverage = dilate(&coverage, width, height, outline);
     }

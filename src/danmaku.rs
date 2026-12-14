@@ -9,6 +9,8 @@ pub(crate) mod bitmap;
 pub(crate) mod client;
 pub(crate) mod model;
 pub(crate) mod overlay;
+/// Temporary overlay counters, removed once the paint path is trusted.
+pub(crate) mod probe;
 pub(crate) mod settings;
 
 pub(crate) use model::{DanmakuMatch, DanmakuTrack};
