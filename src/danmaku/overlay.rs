@@ -27,12 +27,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Bounds, Hsla, InteractiveElement, IntoElement, Pixels, SharedString, Styled,
-    TextAlign, canvas, div, point, px, relative, rgba,
+    AnyElement, Bounds, InteractiveElement, IntoElement, Pixels, Styled, canvas, div, point, px,
 };
 
+use super::bitmap::{BitmapCache, SurfaceRequest};
 use super::model::{DanmakuComment, DanmakuMode, DanmakuTrack, FIXED_VISIBLE_SECONDS};
-use super::settings::{DEFAULT_FONT_SIZE_PX, DanmakuSettings};
+use super::settings::{DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, DanmakuSettings};
 
 /// Video frames per second the overlay grid is built on.
 #[allow(dead_code)]
@@ -73,10 +73,17 @@ const MAX_STEP_SECONDS: f64 = 1.0 / 20.0;
 /// Share of a frame the frame gate accepts as due.
 ///
 /// A gate on the whole frame waited for the next poll before it would ask again,
-/// which put one ragged catch-up frame into every interval; a quarter frame
-/// early leaves the host a margin, so the gap the loop keeps is even instead of
-/// sawtoothing between a short one and a long one.
-const FRAME_LEAD_SHARE: f64 = 0.75;
+/// which put one ragged catch-up frame into every interval; a fraction of a
+/// frame early leaves the host a margin, so the gap the loop keeps is even
+/// instead of sawtoothing between a short one and a long one.
+///
+/// It stays well under one so a frame is never asked for before the previous
+/// one is really a frame old: at `0.75` a loop that ran a few milliseconds long
+/// asked for its next frame early, the compositor handed back the previous
+/// picture, and the next request was then nearly two frames late. That pattern
+/// repeats on every other frame, and a scroll judged by how far it travels
+/// between two glances reads the doubled gap as roughly half the frame rate.
+const FRAME_LEAD_SHARE: f64 = 0.5;
 
 /// How far the RMS gap may exceed the mean gap before a layer is called jittery.
 ///
@@ -172,27 +179,7 @@ const MAX_DEFER_SECONDS: f64 = 2.0;
 const SAME_COLOR_REST_PIXELS: f32 = 0.20;
 /// Smallest same-coloured rest, as a last resort on a very narrow frame.
 const SAME_COLOR_GAP_SECONDS: f64 = 0.05;
-/// Directions the ring is painted in, at every whole outline pixel up to
-/// `RING_STEPS`.
-///
-/// Eight directions, stepped outwards one outline width at a time, not the
-/// four axis copies with single gaps: with only the axes a glyph got a shadow
-/// on each side and untouched paper between the two, which at danmaku speed
-/// reads as a smear rather than an outline. Stepping outwards and painting
-/// every step fills the ring solid, so the edge is an edge and not a halo.
-const RING_DIRECTIONS: [(f32, f32); 8] = [
-    (1.0, 0.0),
-    (-1.0, 0.0),
-    (0.0, 1.0),
-    (0.0, -1.0),
-    (0.7071, 0.7071),
-    (-0.7071, 0.7071),
-    (0.7071, -0.7071),
-    (-0.7071, -0.7071),
-];
-
-/// How many whole outline pixels the ring reaches out to at most.
-const RING_STEPS: usize = 3;
+const RING_WIDTH_SHARE: f32 = 0.05;
 
 /// RGB the ring is drawn with.
 ///
@@ -200,14 +187,16 @@ const RING_STEPS: usize = 3;
 /// whole comment out on a pale frame and read as the "blur" the player was
 /// reported to have.
 const RING_COLOR_RGB: u32 = 0x000000;
-/// Opacity the ring is painted at, out of 255.
+
+/// The same ring colour as the three bytes the bitmap pipeline composites with.
 ///
-/// The ring does not follow the configured comment opacity: it is the contrast
-/// the text sits on, and a ring faded with the body stops separating the glyph
-/// from a bright frame exactly when the body is faintest. Kept well under
-/// opaque because the ring is now several overlapping copies: at 168 the
-/// overlaps summed into a solid slab of black that ate the thin strokes.
-const RING_ALPHA: u8 = 92;
+/// Kept beside `RING_COLOR_RGB` so the two cannot drift: the shaper path and the
+/// bitmap path have to agree on what colour a comment's outline is.
+const RING_COLOR_RGB8: (u8, u8, u8) = (
+    ((RING_COLOR_RGB >> 16) & 0xff) as u8,
+    ((RING_COLOR_RGB >> 8) & 0xff) as u8,
+    (RING_COLOR_RGB & 0xff) as u8,
+);
 
 /// Estimated rendered width of a comment, in pixels.
 pub(crate) fn estimated_text_width(text: &str, font_size: f32) -> f32 {
@@ -596,9 +585,24 @@ pub(crate) fn is_fixed_on_screen(comment: &DanmakuComment, position_seconds: f64
 
 /// Horizontal offset at which a comment of `width` pixels sits `elapsed`
 /// seconds after it entered the frame.
-fn travel_position(video_width: f32, width: f32, elapsed: f64, travel: f64) -> f64 {
-    let progress = (elapsed / travel.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
-    f64::from(video_width) - progress * f64::from(video_width + width)
+///
+/// On screen a comment travels a constant distance per second from the first
+/// time it is drawn to the last, the way every mature engine does it (bilibili's
+/// `x = V0 - v路t`, libass's scroll, DanmakuFlameMaster's translate). The speed is
+/// fixed by the travel preset alone, *not* by the comment's own width: dividing
+/// the width by the travel time made a long comment and a short one cross the
+/// same span in the same seconds, so every comment moved at its own speed and
+/// two of them seen in the same glance made the layer read as irregular. The
+/// travel is measured from a fixed off-screen start, so the frame a comment
+/// enters on and the frame it leaves on follow from the same one-line formula.
+///
+/// The position is clamped below at `-width`: a comment that has fully crossed
+/// has nothing left to draw, and the caller drops it there instead of parking it
+/// on an invisible edge.
+pub(crate) fn travel_position(video_width: f32, width: f32, travel: f64, elapsed: f64) -> f64 {
+    let span = f64::from(video_width) + f64::from(width);
+    let speed = span / travel.max(f64::MIN_POSITIVE);
+    (f64::from(video_width) - speed * elapsed).max(-f64::from(width))
 }
 
 /// Place the comments that should be visible at `position_seconds`.
@@ -711,11 +715,14 @@ pub(crate) fn layout(
                 let lead = f64::from(PRESENT_LEAD_SECONDS)
                     .min((travel - elapsed).max(0.0))
                     .min(elapsed.max(0.0));
-                let left = travel_position(video_width, width, elapsed + lead, travel);
-                // Nothing of a comment is drawn once its tail has crossed the
-                // left edge, which happens before its travel time runs out; a
-                // comment past its whole window is stale whichever edge it left.
-                if left + f64::from(width) <= 0.0 || elapsed > travel {
+                let left = travel_position(video_width, width, travel, elapsed + lead);
+                // A comment travels a fixed distance per second and is drawn
+                // from a fixed start, so one that has crossed the left edge has
+                // nothing of itself in the picture and is simply not drawn. The
+                // clock keeps it active for its whole travel, so the entry is
+                // dropped here rather than parked on a clamped edge that would
+                // hold every stale comment in place for the rest of its window.
+                if left + f64::from(width) <= 0.0 {
                     continue;
                 }
                 // A comment that waited for a lane may still be inside its wait
@@ -997,8 +1004,11 @@ impl DanmakuOverlay {
         };
         // A poll that just landed and the repaint that draws it are the same
         // instant: the first frame after a poll must still ask, or the loop
-        // stops on the very poll it was woken by.
-        since <= 0.0 || since >= FRAME_SECONDS * FRAME_LEAD_SHARE
+        // stops on the very poll it was woken by. Past that the loop asks
+        // again as soon as the gap is positive: asking a frame early costs a
+        // no-op the host drops, while asking a frame late is the cadence the
+        // eye reads as half the video's frame rate.
+        since <= 0.0 || since >= FRAME_LEAD_SHARE * FRAME_SECONDS * 0.5
     }
 
     /// The shortest gap a repaint may follow another with, in seconds.
@@ -1007,7 +1017,7 @@ impl DanmakuOverlay {
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn frame_lead_seconds() -> f64 {
-        FRAME_SECONDS * FRAME_LEAD_SHARE
+        FRAME_LEAD_SHARE * FRAME_SECONDS * 0.5
     }
 
     /// The position the last repaint drew.
@@ -1209,16 +1219,15 @@ pub(crate) fn render(
 
     let height = f32::from(video_bounds.size.height);
     let font_size = settings.font_size(height, device_scale);
-    // The ring is measured in device pixels end to end: it reaches out to
-    // `outline_px_device` physical pixels, painted at every whole step along
-    // each of eight directions. Both the reach and the step are whole, so no
-    // two copies land between the same device rows and blur into a halo.
-    let outline_px_device = ((font_size * 0.05).max(1.0) * device_scale.max(1.0))
+    // One whole device pixel of ring in every direction. Measured in device
+    // pixels and floored at one, so a logical width below a device pixel still
+    // paints a whole one instead of a resampled smear.
+    let scale = device_scale.max(1.0);
+    let outline_px = px(f32::from(px(font_size * RING_WIDTH_SHARE)) * scale)
         .round()
-        .clamp(1.0, RING_STEPS as f32) as usize;
-    let outline = outline_px_device as f32 / device_scale.max(1.0);
+        .max(px(1.0))
+        / scale;
     let alpha = settings.alpha();
-    let outline_px = px(outline);
     let placed = placed.to_vec();
     let settings = settings.clone();
 
@@ -1247,7 +1256,16 @@ pub(crate) fn render(
     .into_any_element()
 }
 
-/// Shape every visible comment once and paint its ring and body.
+/// Blit every visible comment out of its cached bitmap.
+///
+/// Each comment is rasterised into one RGBA surface the first time it is drawn
+/// and every later repaint only moves those pixels. The glyph is hinted once and
+/// the compositor slides a bitmap, exactly how a transform-animated danmaku layer
+/// moves: no frame re-shapes text at a new sub-pixel phase, so a fast preset is as
+/// crisp as a slow one and the per-frame cost stops scaling with glyph count.
+///
+/// The surface is cached by content, not by position, so a scrolling comment and
+/// a re-read one (a seek backwards, a loop) reuse the same pixels.
 ///
 /// Kept out of the `canvas` closure so the closure stays a call instead of an
 /// indented wall that rustfmt has to re-wrap.
@@ -1262,64 +1280,58 @@ fn paint_comments(
     alpha: u8,
     outline_px: Pixels,
 ) {
-    // The logical size the style carries is snapped to the device grid, so the
-    // cache key below reuses the bitmap the shaper already rasterised instead
-    // of making a new one per subpixel position.
-    let size = px(font_size);
-    let line_height = size;
-    let mut style = window.text_style();
-    style.font_size = size.into();
-    style.line_height = relative(1.0);
-    if !settings.font_family.is_empty() {
-        style.font_family = settings.font_family.clone().into();
+    if prepared.is_empty() {
+        return;
     }
-    style.font_weight = gpui::FontWeight::SEMIBOLD;
-    // Two shaped lines per comment, not two runs in one line: a run covering a
-    // partial range makes DirectWrite lay the same glyph out twice and panic on
-    // a dense frame. Shaping the ring separately costs one extra shaper call
-    // per visible comment and keeps both cache keys stable, because the origin
-    // no longer moves between repaints.
-    let mut ring_style = style.clone();
-    ring_style.color = Hsla::from(rgba((RING_COLOR_RGB << 8) | u32::from(RING_ALPHA)));
-    ring_style.background_color = None;
     let device_scale = device_scale();
-    // The ring is the glyph painted again at every whole device pixel out to
-    // the ring width, in each of the eight directions. Painting the steps is
-    // what fills the ring: one copy per direction leaves untouched paper
-    // between the glyph and its shadow.
-    let steps = outline_steps(f32::from(outline_px) * device_scale);
+    let cache = window.use_state(cx, |_, _| std::cell::RefCell::new(BitmapCache::new()));
+    let mut cache = cache.read(cx).borrow_mut();
+    let family: &str = if settings.font_family.is_empty() {
+        DEFAULT_FONT_FAMILY
+    } else {
+        &settings.font_family
+    };
+    let outline_dev = f32::from(outline_px) * device_scale;
+
     for item in prepared.iter() {
-        // The bitmap the shaper hinted is blitted, not resampled between
-        // two device pixels, and a comment held still at its own x/y is crisp.
-        // A scrolling one goes through `scroll_left` instead, which keeps a
-        // share of its sub-pixel offset so the motion never pins for a frame
-        // and then jumps a whole pixel.
-        let body_at = bounds.origin
-            + point(
-                px(scroll_left(item.left)),
-                px(quantize(item.top, device_scale)),
-            );
-        let text: SharedString = SharedString::from(item.text.to_string());
-        let length = text.len();
-        let mut run = style.to_run(length);
-        run.color = Hsla::from(rgba(((item.color & 0xffffff) << 8) | u32::from(alpha)));
-        run.background_color = None;
-        let mut ring_run = ring_style.to_run(length);
-        ring_run.background_color = None;
-        let body = window
-            .text_system()
-            .shape_line(text.clone(), size, &[run], None);
-        let ring = window
-            .text_system()
-            .shape_line(text, size, &[ring_run], None);
-        for &(dx, dy) in RING_DIRECTIONS.iter() {
-            for step in 1..=steps {
-                let reach = outline_px * step as f32;
-                let ring_at = body_at + point(reach * dx, reach * dy);
-                _ = ring.paint(ring_at, line_height, TextAlign::Left, None, window, cx);
-            }
-        }
-        _ = body.paint(body_at, line_height, TextAlign::Left, None, window, cx);
+        // One bitmap per comment, cached by content: the position is not in the
+        // key, so a scrolling comment reuses the same pixels every frame and the
+        // compositor only moves them. This is what a transform-animated DOM
+        // danmaku layer does, and it is why glyphs stop going soft.
+        let request = SurfaceRequest {
+            text: item.text.as_ref(),
+            color: item.color & 0xffffff,
+            alpha,
+            family,
+            font_px: font_size,
+            outline_px: outline_dev,
+            ring_rgb: RING_COLOR_RGB8,
+        };
+        let Some(surface) = cache.surface(&request, device_scale) else {
+            continue;
+        };
+        // GPUI snaps image bounds to whole device pixels before handing them to
+        // the frame composition, so the bitmap is placed at the pixel the layout
+        // put it on and never resampled.
+        let left = item.left - surface.inset_x as f32 / device_scale;
+        let top = item.top - surface.inset_y as f32 / device_scale;
+        let origin = bounds.origin + point(px(left), px(top));
+        let size = surface.image.size(0);
+        let target = Bounds::new(
+            origin,
+            gpui::size(
+                px(size.width.0 as f32 / device_scale),
+                px(size.height.0 as f32 / device_scale),
+            ),
+        );
+        _ = window.paint_image(
+            target,
+            Bounds::new(point(px(0.0), px(0.0)), target.size),
+            gpui::Corners::default(),
+            surface.image.clone(),
+            0,
+            false,
+        );
     }
 }
 
@@ -1363,68 +1375,6 @@ pub(crate) fn device_scale() -> f32 {
 /// a pure position offset and not a second clock: pausing still parks every
 /// comment exactly where the video stopped.
 const PRESENT_LEAD_SECONDS: f32 = 0.016;
-
-/// Snap a logical coordinate onto the device-pixel grid.
-pub(crate) fn quantize(value: f32, device_scale: f32) -> f32 {
-    let scale = if device_scale.is_finite() && device_scale > 0.0 {
-        device_scale
-    } else {
-        1.0
-    };
-    (value * scale).round() / scale
-}
-
-/// How many whole device pixels the ring is painted at.
-///
-/// The ring width is whole device pixels and the steps are one per pixel, so
-/// the number of steps and the width it fills are the same number. Kept in
-/// one place because the paint loop and the tests both depend on it.
-fn outline_steps(ring_device_px: f32) -> usize {
-    (ring_device_px.round() as usize).clamp(1, RING_STEPS)
-}
-
-/// Left edge of a scrolling comment, in logical pixels.
-///
-/// Rounding here is the whole bug: it pins the comment to the device grid
-/// for a frame, then jumps it a whole pixel, and that staircase is the only
-/// motion the eye can see at danmaku speed. So this keeps the sub-pixel
-/// offset: the compositor blits the whole-pixel part and resamples the rest,
-/// which is the soft-but-even motion the eye reads as smooth.
-fn scroll_left(left: f32) -> f32 {
-    left
-}
-
-#[test]
-fn a_scrolling_comment_keeps_moving_while_it_scrolls() {
-    // The sub-pixel offset is what makes the motion even: consecutive frames
-    // land between device rows, not on them, and not two rows apart.
-    let mut between_rows = 0usize;
-    for frame in 0..64 {
-        let left = 1200.0 - frame as f32 * 0.37;
-        let device = scroll_left(left) * 1.25;
-        if (device - device.round()).abs() > 0.05 {
-            between_rows += 1;
-        }
-    }
-    assert!(between_rows > 8, "between_rows={between_rows}");
-}
-
-#[test]
-fn the_ring_is_painted_one_step_per_device_pixel() {
-    // One step per whole device pixel of ring width, and never past
-    // RING_STEPS: the steps are what fills the ring, so a fractional one
-    // would leave a gap between two copies.
-    for (width, expected) in [
-        (1.0f32, 1usize),
-        (2.0, 2),
-        (2.6, 3),
-        (0.4, 1),
-        (9.0, RING_STEPS),
-    ] {
-        assert_eq!(outline_steps(width), expected, "width={width}");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

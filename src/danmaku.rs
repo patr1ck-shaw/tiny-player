@@ -5,6 +5,7 @@
 //! them ready for time lookup, [`overlay`] lays them out, and [`settings`]
 //! persists the user preferences.
 
+pub(crate) mod bitmap;
 pub(crate) mod client;
 pub(crate) mod model;
 pub(crate) mod overlay;
