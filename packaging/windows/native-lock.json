@@ -30,7 +30,7 @@
     "version": "n9.1-latest",
     "filename": "ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip",
     "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip",
-    "sha256": "f3bfe23808385eef3b6503645e648e3b2a2bd367170cf358b3ed6874c8dcac5e",
+    "sha256": "34eab2e1daf6a3a43f5c2c483134d5e9f94ec50be1c6b2172ed6c5010b4df4dd",
     "build_source": "https://github.com/BtbN/FFmpeg-Builds"
   },
   "packages": [

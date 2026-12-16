@@ -18,8 +18,25 @@ fn subscriber(log: &Arc<PlaybackFileLog>, console: &str) -> impl tracing::Subscr
         )
 }
 
-fn emit(sequence: u64) {
+/// One DEBUG line from the decoder, the noise the file used to be made of.
+///
+/// Kept as the negated case: the file has to stay free of decoder detail, and a
+/// leak here is what a filter change would look like. Callers use it through
+/// `emit`, so the attribute keeps it out of the dead-code report.
+#[allow(dead_code)]
+fn emit_decoder_detail(sequence: u64) {
     tracing::debug!(target: "tiny_playback::backend::ffmpeg::audio", sequence, "audio diagnostic");
+}
+
+/// One DEBUG line from the decoder: must never reach the file.
+#[allow(dead_code)]
+fn emit(sequence: u64) {
+    emit_decoder_detail(sequence);
+}
+
+/// One DEBUG line from a module whose detail is kept whole.
+fn emit_detail(sequence: u64) {
+    tracing::debug!(target: "tiny_player::player::page", sequence, "player diagnostic");
 }
 
 #[test]
@@ -29,14 +46,14 @@ fn playback_logging_toggles_live_independently_of_console_and_preserves_recorded
     let log = Arc::new(PlaybackFileLog::new(Some(path.clone())));
     tracing::subscriber::with_default(subscriber(&log, "off"), || {
         log.begin_playback();
-        emit(901);
+        emit_detail(901);
         assert!(!path.exists(), "disabled logging must not create a file");
         log.set_enabled(true).unwrap();
-        emit(902);
+        emit_detail(902);
         log.set_enabled(false).unwrap();
-        emit(903);
+        emit_detail(903);
         log.set_enabled(true).unwrap();
-        emit(904);
+        emit_detail(904);
     });
     log.shutdown();
     let text = fs::read_to_string(path).unwrap();
@@ -55,13 +72,13 @@ fn each_playback_replaces_the_previous_recording_but_toggles_keep_the_current_on
     tracing::subscriber::with_default(subscriber(&log, "off"), || {
         log.set_enabled(true).unwrap();
         log.begin_playback();
-        emit(1001);
+        emit_detail(1001);
         log.begin_playback();
-        emit(1002);
+        emit_detail(1002);
         log.set_enabled(false).unwrap();
-        emit(1003);
+        emit_detail(1003);
         log.set_enabled(true).unwrap();
-        emit(1004);
+        emit_detail(1004);
     });
     log.shutdown();
     let text = fs::read_to_string(path).unwrap();
@@ -82,10 +99,10 @@ fn starting_playback_while_logging_is_off_defers_overwrite_until_recording_resum
         log.set_enabled(true).unwrap();
         log.set_enabled(false).unwrap();
         log.begin_playback();
-        emit(1101);
+        emit_detail(1101);
         assert_eq!(fs::read(&path).unwrap(), b"previous playback\n");
         log.set_enabled(true).unwrap();
-        emit(1102);
+        emit_detail(1102);
     });
     log.shutdown();
     let text = fs::read_to_string(path).unwrap();
@@ -169,7 +186,7 @@ fn playback_reset_during_field_formatting_cannot_mix_the_previous_event_into_the
     log.set_enabled(true).unwrap();
     tracing::subscriber::with_default(subscriber(&log, "off"), || {
         tracing::debug!(target: "tiny_playback::backend", field = ?ResetOnFormat(Arc::clone(&log)));
-        emit(1201);
+        emit_detail(1201);
     });
     log.shutdown();
     let text = fs::read_to_string(path).unwrap();
@@ -178,13 +195,16 @@ fn playback_reset_during_field_formatting_cannot_mix_the_previous_event_into_the
 }
 
 #[test]
-fn playback_file_accepts_debug_and_higher_events_only_from_playback_targets() {
+fn playback_file_keeps_warnings_and_errors_everywhere_but_detail_only_where_it_explains() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("playback-debug.log");
     let log = Arc::new(PlaybackFileLog::new(Some(path.clone())));
     log.set_enabled(true).unwrap();
     tracing::subscriber::with_default(subscriber(&log, "off"), || {
-        emit(801);
+        // The decoder's DEBUG is the volume this filter exists to remove: at
+        // DEBUG it wrote tens of megabytes per episode and said nothing about
+        // the picture.
+        tracing::debug!(target: "tiny_playback::backend::ffmpeg::audio", sequence = 801);
         tracing::debug!(target: "tiny_playback::render_host::renderer", sequence = 802);
         tracing::debug!(target: "tiny_playback::libplacebo", sequence = 803);
         tracing::debug!(target: "tiny_player::player::page", sequence = 804);
@@ -192,24 +212,56 @@ fn playback_file_accepts_debug_and_higher_events_only_from_playback_targets() {
         tracing::debug!(target: "tiny_player::home", sequence = 806);
         tracing::debug!(target: "reqwest", sequence = 807);
         tracing::debug!(target: "tiny_playback::backend_extra", sequence = 808);
-        tracing::trace!(target: "tiny_playback::backend::ffmpeg", sequence = 809);
-        tracing::info!(target: "tiny_playback::backend::ffmpeg", sequence = 810);
-        tracing::warn!(target: "tiny_playback::backend::ffmpeg", sequence = 811);
-        tracing::error!(target: "tiny_playback::backend::ffmpeg", sequence = 812);
-        tracing::warn!(target: "tiny_player::emby", sequence = 813);
-        tracing::error!(target: "reqwest", sequence = 814);
-        tracing::info!(target: "tiny_playback::backend_extra", sequence = 815);
+        tracing::debug!(target: "tiny_player::danmaku::overlay", sequence = 809);
+        tracing::trace!(target: "tiny_playback::backend::ffmpeg", sequence = 810);
+        // A decoder that failed still explains itself: WARN and ERROR are kept
+        // from every playback module, whatever its DEBUG allowance is.
+        tracing::info!(target: "tiny_playback::backend::ffmpeg", sequence = 811);
+        tracing::warn!(target: "tiny_playback::backend::ffmpeg", sequence = 812);
+        tracing::error!(target: "tiny_playback::backend::ffmpeg", sequence = 813);
+        tracing::warn!(target: "tiny_player::emby", sequence = 814);
+        tracing::error!(target: "reqwest", sequence = 815);
+        tracing::info!(target: "tiny_playback::backend_extra", sequence = 816);
+        tracing::warn!(target: "tiny_player::danmaku::bitmap", sequence = 817);
     });
     log.shutdown();
     let text = fs::read_to_string(path).unwrap();
-    for sequence in 801..=815 {
+    // 801..=809: which DEBUG lines survive, and why.
+    for (sequence, expected) in [
+        (801, false), // decoder DEBUG: the noise being removed
+        (802, false), // render_host DEBUG: INFO is its ceiling
+        (803, false), // same for libplacebo
+        (804, true),  // the player's own module keeps its detail
+        (805, false), // not a playback module
+        (806, false),
+        (807, false),
+        (808, false), // a lookalike prefix is not a child of the module
+        (809, true),  // the danmaku overlay is why this file exists
+    ] {
         assert_eq!(
             text.contains(&format!("sequence={sequence}")),
-            sequence <= 804 || (810..=812).contains(&sequence),
-            "{text}"
+            expected,
+            "sequence={sequence}\n{text}"
         );
     }
-    for (level, sequence) in [("DEBUG", 801), ("INFO", 810), ("WARN", 811), ("ERROR", 812)] {
+    // TRACE is below DEBUG: never written.
+    assert!(!text.contains("sequence=810"), "{text}");
+    // WARN and ERROR land from every playback module, known or not.
+    for sequence in [812, 813, 817] {
+        assert!(
+            text.contains(&format!("sequence={sequence}")),
+            "sequence={sequence}\n{text}"
+        );
+    }
+    // INFO is kept only where the module is listed as `Info` or `Detail`; the
+    // decoder sits at `Warnings`, so its INFO is dropped with its DEBUG.
+    for sequence in [811, 814, 815] {
+        assert!(
+            !text.contains(&format!("sequence={sequence}")),
+            "sequence={sequence}\n{text}"
+        );
+    }
+    for (level, sequence) in [("DEBUG", 804), ("WARN", 812), ("ERROR", 813)] {
         let line = text
             .lines()
             .find(|line| line.contains(&format!("sequence={sequence}")))
@@ -234,7 +286,9 @@ fn playback_file_preserves_original_messages_errors_paths_and_fields() {
         let span = tracing::debug_span!(target: "tiny_player::emby", "server request", parent_only = "unrelated parent context");
         let _entered = span.enter();
         let error = io::Error::other(format!("failed to read {URL}"));
-        tracing::debug!(target: "tiny_playback::backend::ffmpeg",
+        // Formatted through the player's own detail target: this test pins how a
+        // message is rendered, not which module may reach the file.
+        tracing::debug!(target: "tiny_player::player::page::backend_events",
             error = %error,
             error_details = ?error,
             url = URL,
@@ -384,4 +438,40 @@ fn new_log_files_are_private_to_the_current_user() {
         fs::metadata(path).unwrap().permissions().mode() & 0o777,
         0o600
     );
+}
+
+/// The layer's own warnings must reach the file that exists to explain them.
+///
+/// The danmaku overlay reports why a loaded track paints nothing, and every one
+/// of those lines carries a `tiny_player::danmaku` target. The file layer only
+/// writes events whose target is on its allow-list, so a missing entry made the
+/// whole diagnosis invisible: a user copying the log back handed over a file
+/// that could only say the picture was fine.
+#[test]
+fn danmaku_diagnostics_reach_the_playback_log() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("playback-debug.log");
+    let log = Arc::new(PlaybackFileLog::new(Some(path.clone())));
+    tracing::subscriber::with_default(subscriber(&log, "off"), || {
+        log.begin_playback();
+        log.set_enabled(true).unwrap();
+        tracing::warn!(
+            target: "tiny_player::danmaku",
+            walk = "track=12 window=3 placed=0",
+            gate = "parked behind another comment",
+            "danmaku overlay drew nothing this repaint"
+        );
+        tracing::warn!(
+            target: "danmaku::overlay",
+            "a target without the crate prefix still explains the layer"
+        );
+    });
+    log.shutdown();
+    let text = fs::read_to_string(path).unwrap();
+    assert!(
+        text.contains("danmaku overlay drew nothing this repaint"),
+        "{text}"
+    );
+    assert!(text.contains("track=12 window=3 placed=0"), "{text}");
+    assert!(text.contains("a target without the crate prefix"), "{text}");
 }

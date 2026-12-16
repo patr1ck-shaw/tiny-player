@@ -27,6 +27,30 @@ pub struct DecodedFrame {
     pub pixels: FramePixels,
 }
 
+impl DecodedFrame {
+    /// Rough retained-memory estimate used by queue admission. Owned buffers
+    /// report their actual allocation; GPU-backed frames report the nominal
+    /// plane size because their surfaces live in VRAM (or shared system RAM).
+    pub fn byte_len(&self) -> usize {
+        match &self.pixels {
+            FramePixels::Bgra8(bytes) => bytes.len(),
+            FramePixels::RawVideo(frame) => frame.plane_byte_len(),
+            FramePixels::VulkanVideo(frame) => frame.format.frame_byte_len(self.size),
+            FramePixels::DmaBufVideo(frame) => frame.format.frame_byte_len(self.size),
+        }
+    }
+}
+
+impl RawVideoFrame {
+    fn plane_byte_len(&self) -> usize {
+        match &self.planes {
+            RawVideoPlanes::Owned(planes) => planes.iter().fold(0usize, |total, plane| {
+                total.saturating_add(plane.data.capacity())
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FramePts {
     pub nsecs: u64,

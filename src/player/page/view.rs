@@ -81,6 +81,9 @@ impl Render for PlaybackPage {
         // Danmaku advance on their own clock, not on the video presenter's: they
         // need a frame whenever the overlay can still move, even while the
         // backend presenter is idle.
+        // Record the window scale before the danmaku plan measures a line at
+        // that scale; the paint path below then uses the same snapshot.
+        crate::danmaku::overlay::set_device_scale(window.scale_factor());
         let danmaku_frame = self.danmaku_frame(cx);
         let danmaku_animating = danmaku_frame.as_ref().is_some_and(|frame| frame.animating);
         if danmaku_animating {

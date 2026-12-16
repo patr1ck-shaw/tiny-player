@@ -240,7 +240,9 @@ fn test_queued_video_frame(timeline_nsecs: u64) -> QueuedVideoFrame {
     }
 }
 
-fn test_vulkan_queued_video_frame(timeline_nsecs: u64) -> QueuedVideoFrame {
+pub(in crate::backend::ffmpeg) fn test_vulkan_queued_video_frame(
+    timeline_nsecs: u64,
+) -> QueuedVideoFrame {
     let mut queued = test_queued_video_frame(timeline_nsecs);
     let mut av_frame = AvFrame::new().expect("FFmpeg frame allocates");
     unsafe {

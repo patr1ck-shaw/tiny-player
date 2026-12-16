@@ -28,6 +28,10 @@ windowscodecs.dll winhttp.dll wininet.dll winmm.dll winspool.drv wintrust.dll
 wldap32.dll ws2_32.dll wtsapi32.dll
 """.split())
 
+# Microsoft VC++ / UCRT redistributable: supplied by Windows itself (plus
+# the UCRT app-local fallback), never by the pinned native packages.
+SYSTEM_DLLS.update({"vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"})
+
 
 def is_system(name):
     return name in SYSTEM_DLLS or name.startswith(("api-ms-win-", "ext-ms-win-"))

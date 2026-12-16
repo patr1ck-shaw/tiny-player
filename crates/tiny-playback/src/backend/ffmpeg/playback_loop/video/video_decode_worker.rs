@@ -23,7 +23,12 @@ use super::{
 };
 
 const VIDEO_DECODE_COMMAND_QUEUE_CAPACITY: usize = 4;
-const SOFTWARE_DECODED_VIDEO_QUEUE_CAPACITY: usize = 24;
+// Keep the handoff between the decoder thread and the coordinator small: every
+// decoded frame owns a full-size AVFrame (often 4K/10-bit), and the outer
+// decoded_frames queue already provides our lookahead. A result channel sized
+// to the outer queue doubled the retained decoded-frame budget with no benefit.
+const VIDEO_DECODE_RESULT_QUEUE_CAPACITY: usize = 2;
+const SOFTWARE_DECODED_VIDEO_QUEUE_CAPACITY: usize = 8;
 
 pub(super) struct VideoDecodeWorker {
     command_tx: mpsc::SyncSender<VideoDecodeCommand>,
@@ -272,8 +277,7 @@ impl VideoDecodeWorker {
         } else {
             SOFTWARE_DECODED_VIDEO_QUEUE_CAPACITY
         };
-        let result_queue_capacity =
-            decoded_frame_queue_capacity.saturating_add(VIDEO_DECODE_COMMAND_QUEUE_CAPACITY);
+        let result_queue_capacity = VIDEO_DECODE_RESULT_QUEUE_CAPACITY;
         let (result_tx, result_rx) = mpsc::sync_channel(result_queue_capacity);
         let progress = Arc::new(VideoDecodeWorkerProgress::default());
         let worker_progress = Arc::clone(&progress);

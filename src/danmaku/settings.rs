@@ -271,13 +271,13 @@ impl DanmakuSettings {
     /// Step the pixel size used by the in-player panel up or down by one and
     /// stop at the ends.
     ///
-    /// A ±1 px step rather than presets: text over video is judged by eye, and a
-    /// preset ladder either jumps too far in one press or is too coarse to land
-    /// on the size that reads best for a given video height. One pixel is also
-    /// the only step that keeps a size which was already on the physical-pixel
-    /// grid of the display; a 2 px ladder snapped to a device grid makes every
-    /// other press change the size by 3 px and the in-between sizes unusable.
-    /// A stored size that is off the grid still moves in the pressed direction.
+    /// A half-pixel step rather than presets: text over video is judged by eye,
+    /// and a preset ladder either jumps too far in one press or is too coarse to
+    /// land on the size that reads best for a given video height. Half a base
+    /// pixel keeps the size on the physical grid wherever the video-height
+    /// scaling already lands there, and halves the jump for a reader who wants
+    /// to fine tune. A stored size that is off the grid still moves in the
+    /// pressed direction.
     pub(crate) fn stepping_font_size(mut self, up: bool) -> Self {
         let step = f64::from(FONT_SIZE_STEP_PX);
         let current = f64::from(self.font_size_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX));
@@ -382,8 +382,8 @@ impl DanmakuSettings {
     /// a text run whose size falls between two device pixels is rasterised as a
     /// resampled bitmap (grey, soft letters), while a size on the grid lands on
     /// the coverage HintingDPI produces for it and stays crisp. It also makes
-    /// the 1 px stepper move one physical pixel at a time on a HiDPI window
-    /// instead of 1.5 logical ones.
+    /// the half-pixel stepper fine-tunes the snapped size on a HiDPI window
+    /// without leaving the physical-pixel grid.
     pub(crate) fn font_size(&self, video_height: f32, device_scale: f32) -> f32 {
         let scaled = (video_height * 0.038).clamp(14.0, 44.0) * self.font_scale.factor();
         let px = self.font_size_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX);
@@ -409,11 +409,10 @@ pub(crate) const DEFAULT_MAX_LANES: usize = 24;
 /// One press of the font stepper moves the size by this many base pixels.
 ///
 /// A constant instead of an inline literal because the stepper, its tests and
-/// the panel's own stepping all have to agree on what "one step" is. One pixel
-/// is the only step that keeps a size which already sits on the display's
-/// physical-pixel grid on it; a coarser ladder snapped to a HiDPI grid makes
-/// every other press jump two or three physical pixels instead of one.
-pub(crate) const FONT_SIZE_STEP_PX: f32 = 1.0;
+/// the panel's own stepping all have to agree on what "one step" is. Half a
+/// base pixel gives a finer ladder than the old whole pixel without letting a
+/// single press leave the snapped device-pixel grid in unusable gaps.
+pub(crate) const FONT_SIZE_STEP_PX: f32 = 0.5;
 pub(crate) const MIN_FONT_SIZE_PX: f32 = 12.0;
 pub(crate) const MAX_FONT_SIZE_PX: f32 = 48.0;
 pub(crate) const DEFAULT_FONT_SIZE_PX: f32 = 22.0;
@@ -733,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn font_size_steps_one_pixel_at_a_time_and_stops_at_the_ends() {
+    fn font_size_steps_half_a_base_pixel_at_a_time_and_stops_at_the_ends() {
         let settings = DanmakuSettings::default();
         let bigger = settings.clone().stepping_font_size(true);
         assert!((bigger.font_size_px - (settings.font_size_px + FONT_SIZE_STEP_PX)).abs() < 1.0e-6);
@@ -770,14 +769,14 @@ mod tests {
     #[test]
     fn an_off_grid_size_snaps_in_the_pressed_direction() {
         let between = DanmakuSettings {
-            font_size_px: 21.0,
+            font_size_px: 21.2,
             ..DanmakuSettings::default()
         };
         assert!(
-            (between.clone().stepping_font_size(true).font_size_px - 22.0).abs() < f32::EPSILON
+            (between.clone().stepping_font_size(true).font_size_px - 21.5).abs() < f32::EPSILON
         );
         assert!(
-            (between.clone().stepping_font_size(false).font_size_px - 20.0).abs() < f32::EPSILON
+            (between.clone().stepping_font_size(false).font_size_px - 21.0).abs() < f32::EPSILON
         );
         let huge = DanmakuSettings {
             font_size_px: 100.0,

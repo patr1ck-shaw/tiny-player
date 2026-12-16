@@ -112,12 +112,33 @@ try {
         $cargoArgs += @($TestFilter, '--', '--nocapture')
     }
     if (-not $SkipBuild) {
-        & cargo @cargoArgs
-        if ($LASTEXITCODE -ne 0) { throw "Cargo $Mode failed." }
+        # Cargo writes its progress to stderr, and this script runs with
+        # $ErrorActionPreference = 'Stop'. An external command is turned into an
+        # exception whenever its redirected output carries an error record, which
+        # is every "Compiling" line cargo prints, so the build used to abort on
+        # its own progress and the bundle after it never ran. Running it with the
+        # preference relaxed for this one call keeps cargo's output visible and
+        # leaves the exit code as the only verdict.
+        $previous = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & cargo @cargoArgs
+            $cargoExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previous
+        }
+        if ($cargoExit -ne 0) { throw "Cargo $Mode failed." }
     }
     if ($Mode -eq 'Package') {
-        & $Python 'packaging/windows/bundle.py'
-        if ($LASTEXITCODE -ne 0) { throw 'Portable bundle verification failed.' }
+        $previous = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $Python 'packaging/windows/bundle.py'
+            $bundleExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previous
+        }
+        if ($bundleExit -ne 0) { throw 'Portable bundle verification failed.' }
     }
 }
 finally {

@@ -95,6 +95,48 @@ fn queued_video_limit_keeps_decode_headroom_above_one_second() {
 }
 
 #[test]
+fn queued_video_limit_caps_large_frames_by_memory_after_the_prebuffer_floor() {
+    let large_frames = |count: u64| -> VecDeque<QueuedVideoFrame> {
+        (0..count)
+            .map(|index| {
+                let mut frame = test_vulkan_queued_video_frame(1_000_000_000 + index * 10_000_000);
+                frame.frame.size = RenderSize {
+                    width: 3840,
+                    height: 2160,
+                };
+                frame.duration_nsecs = 10_000_000;
+                frame.source_duration_nsecs = 10_000_000;
+                frame
+            })
+            .collect()
+    };
+
+    let under_floor = large_frames(22);
+    assert!(
+        under_floor
+            .iter()
+            .map(|frame| frame.frame.byte_len())
+            .sum::<usize>()
+            > super::super::clock::QUEUED_VIDEO_MEMORY_BUDGET_BYTES
+    );
+    assert!(!queued_video_limit_reached(&under_floor, false));
+
+    // 300 ms of timeline and only 30 frames, so the byte budget is the only
+    // limit that can trigger.
+    let at_floor = large_frames(30);
+    assert!(
+        at_floor
+            .iter()
+            .map(|frame| frame.frame.byte_len())
+            .sum::<usize>()
+            >= super::super::clock::QUEUED_VIDEO_MEMORY_BUDGET_BYTES
+    );
+    assert!(at_floor.len() < DECODED_VIDEO_QUEUE_LIMIT_FRAMES);
+    assert!(queued_video_duration(&at_floor) < AUDIO_VIDEO_QUEUE_LIMIT_DURATION);
+    assert!(queued_video_limit_reached(&at_floor, false));
+}
+
+#[test]
 fn queued_video_limit_uses_vulkan_frame_cap() {
     let mut queue = VecDeque::new();
     for index in 0..VULKAN_DECODED_VIDEO_QUEUE_LIMIT_FRAMES {

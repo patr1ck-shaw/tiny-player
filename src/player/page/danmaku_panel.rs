@@ -221,7 +221,7 @@ impl PlaybackPage {
             .gap_1()
             .child(self.render_step_row(
                 "字号",
-                format!("{font_size_px:.0} px"),
+                format!("{font_size_px:.1} px"),
                 DanmakuAdjust::FontSize,
                 cx,
             ))
@@ -653,7 +653,7 @@ fn render_panel_title(size_px: f32, lanes: usize, theme: &crate::theme::TinyThem
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .overflow_hidden()
-                .child(format!("{size_px:.0}px · {lanes} 行")),
+                .child(format!("{size_px:.1}px · {lanes} 行")),
         )
         .into_any_element()
 }

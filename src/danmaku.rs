@@ -9,8 +9,6 @@ pub(crate) mod bitmap;
 pub(crate) mod client;
 pub(crate) mod model;
 pub(crate) mod overlay;
-/// Temporary overlay counters, removed once the paint path is trusted.
-pub(crate) mod probe;
 pub(crate) mod settings;
 
 pub(crate) use model::{DanmakuMatch, DanmakuTrack};
@@ -22,31 +20,6 @@ pub(crate) use settings::{
 use gpui::{App, Global};
 
 impl Global for DanmakuSettings {}
-
-/// Why the danmaku overlay paints nothing while a track is loaded.
-///
-/// Every condition between "the service handed back comments" and "a glyph
-/// lands in the picture" used to fail silently, which made a loaded track with
-/// an empty picture impossible to diagnose from the outside. The processor
-/// records the first reason a frame was empty and logs it once per change, so a
-/// report of an empty layer comes with the reason attached.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct DanmakuProbe(Option<String>);
-
-impl Global for DanmakuProbe {}
-
-impl DanmakuProbe {
-    pub(crate) fn set(cx: &mut App, reason: Option<String>) {
-        let current = cx.try_global::<Self>().and_then(|probe| probe.0.clone());
-        if current == reason {
-            return;
-        }
-        if let Some(reason) = &reason {
-            tracing::warn!(target: "tiny_player::danmaku", reason, "弹幕图层为空");
-        }
-        cx.set_global(Self(reason));
-    }
-}
 
 impl DanmakuSettings {
     pub(crate) fn get(cx: &App) -> Self {
@@ -113,7 +86,8 @@ struct ParkedDanmaku {
 impl DanmakuState {
     /// Run `draw` against the lane plan for the current track, computing it only
     /// when the track, the width, the speed, the lane cap or the font size
-    /// changed.
+    /// changed. `font_size` is the glyph size measured from the fitted picture,
+    /// which the painter will draw with.
     ///
     /// The plan is handed out as a `Ref` because a repaint only borrows the page
     /// immutably; it is filled inside the same cell so the borrow stays alive
@@ -121,26 +95,17 @@ impl DanmakuState {
     pub(crate) fn with_plan<R>(
         &self,
         video_width: f32,
-        video_height: f32,
+        font_size: f32,
         settings: &DanmakuSettings,
         draw: impl FnOnce(&DanmakuTrack, &overlay::DanmakuPlan) -> R,
     ) -> Option<R> {
         let track = self.track.as_ref()?;
         let travel = f64::from(settings.travel_seconds().max(1.0));
         let lanes = settings.lane_limit().max(1);
-        let font_size = overlay::plan_font_size(Some(video_height));
+        let family = overlay::font_family(settings);
         let mut plan = self.plan.borrow_mut();
-        if !plan.covers(track, video_width, travel, lanes, font_size) {
-            *plan = overlay::plan(track, settings, video_width, Some(video_height));
-            probe::plan_built(
-                track.len(),
-                plan.lane_rows(),
-                video_width,
-                video_height,
-                travel,
-                lanes,
-                font_size,
-            );
+        if !plan.covers(track, video_width, travel, lanes, font_size, family) {
+            *plan = overlay::plan_with_font_size(track, settings, video_width, font_size);
         }
         Some(draw(track, &plan))
     }
@@ -311,6 +276,25 @@ impl DanmakuState {
     pub(crate) fn matches_loaded(&mut self, matches: Vec<DanmakuMatch>, selected: Option<i64>) {
         self.selected = selected.or_else(|| matches.first().map(|entry| entry.episode_id));
         self.matches = matches;
+        self.loading = false;
+    }
+
+    /// The service answered with an empty comment list.
+    ///
+    /// This is a distinct outcome from both "loading" and "failed". The episode
+    /// matched, so the candidate list stays usable, but the empty list means
+    /// the overlay has nothing to paint and there is no HTTP error to show. It
+    /// gets a hint (not an error) so the panel reads "this episode has no
+    /// comments" instead of looking like a load that never finishes.
+    pub(crate) fn empty_selection(&mut self, matches: Vec<DanmakuMatch>, selected: i64) {
+        self.track = None;
+        // The plan describes the comments that were just swapped out.
+        self.plan.borrow_mut().clear();
+        self.error = None;
+        self.hint = Some(format!("剧集 {selected} 没有弹幕，可切换其它匹配"));
+        self.loading = false;
+        self.matches = matches;
+        self.selected = Some(selected);
     }
 
     pub(crate) fn failed(&mut self, error: String) {
@@ -386,6 +370,30 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_answer_stops_loading_and_keeps_the_candidates() {
+        // An empty comment list used to leave `loading` set forever, so the
+        // overlay stayed on "loading" while it really had an answer.
+        let mut state = DanmakuState::default();
+        let matches = vec![DanmakuMatch {
+            episode_id: 7,
+            title: "A - 1".into(),
+            source: String::new(),
+        }];
+        state.begin_loading();
+        state.restore_matches(matches.clone(), Some(7));
+        assert!(state.is_loading());
+        state.empty_selection(matches, 7);
+        assert!(!state.is_loading(), "an empty answer is not a pending load");
+        assert!(state.track().is_none());
+        // It is a hint, not a failure: nothing was broken, there is just
+        // nothing to paint.
+        assert!(state.error().is_none());
+        assert!(state.hint().is_some());
+        assert_eq!(state.selected(), Some(7));
+        assert_eq!(state.matches().len(), 1);
+    }
+
+    #[test]
     fn a_hint_is_not_an_error_and_both_clear_together() {
         let mut state = DanmakuState::default();
         state.set_hint("pick one".into());
@@ -404,3 +412,5 @@ mod tests {
         assert!(state.hint().is_none());
     }
 }
+
+include!("danmaku_tests.rs");

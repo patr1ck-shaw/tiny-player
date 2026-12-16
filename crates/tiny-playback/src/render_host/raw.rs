@@ -115,6 +115,17 @@ impl RawVideoFormat {
     ) -> Result<RawVideoPlaneLayout> {
         self.plane_layout(size, plane)
     }
+
+    /// Tightly packed byte estimate for a full frame. This is used for memory
+    /// budgeting of GPU-backed frames, where we only know size and format.
+    pub fn frame_byte_len(self, size: RenderSize) -> usize {
+        (0..self.plane_count()).fold(0usize, |total, plane| {
+            let Ok(layout) = self.plane_layout(size, plane) else {
+                return total;
+            };
+            total.saturating_add(layout.row_len.saturating_mul(layout.height as usize))
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

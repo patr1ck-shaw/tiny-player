@@ -18,13 +18,14 @@ use super::{
     AUDIO_OUTPUT_VIDEO_LEAD_DURATION, AUDIO_REBUFFER_DELAYED_START_MAX,
     AUDIO_REBUFFER_PREFILL_TARGET, AUDIO_VIDEO_REBUFFER_DRIFT_RESET_THRESHOLD, AudioOutput,
     DEFAULT_VIDEO_FRAME_DURATION_NSECS, DemuxReaderWatermark, FfmpegControl,
-    PENDING_AUDIO_CONTINUITY_TOLERANCE, QueuedVideoFrame,
+    PENDING_AUDIO_CONTINUITY_TOLERANCE, QUEUED_VIDEO_MEMORY_MIN_DURATION, QueuedVideoFrame,
     VIDEO_DECODE_SKIP_NONREF_LOW_WATER_DURATION, VIDEO_OUTPUT_REBUFFER_AUDIO_STALL_FALLBACK_AFTER,
     VIDEO_OUTPUT_REBUFFER_ENTER_AFTER, VIDEO_OUTPUT_REBUFFER_LOW_WATER_DURATION,
     VIDEO_OUTPUT_REBUFFER_MIN_STABLE_RESUME_DURATION, VIDEO_OUTPUT_REBUFFER_RESUME_DURATION,
     VIDEO_OUTPUT_REBUFFER_STALLED_FALLBACK_AFTER, VIDEO_OUTPUT_START_AV_SYNC_TOLERANCE,
     VIDEO_OUTPUT_START_PREBUFFER_DURATION, duration_nsecs, queued_video_duration,
-    queued_video_frames_have_vulkan, queued_video_limit_duration, queued_video_target_duration,
+    queued_video_frames_have_vulkan, queued_video_limit_duration,
+    queued_video_memory_limit_reached, queued_video_target_duration,
 };
 #[cfg(test)]
 use super::{
@@ -1405,9 +1406,13 @@ pub(in crate::backend::ffmpeg) fn playback_resume_waterline_with_target(
     let initial_video_clock_until_delayed_audio = initial_delayed_audio_start_gap_nsecs.is_some();
     let video_first_audio_gap_reset =
         options.allow_audio_gap_at_video_resume && rebuffer_delayed_audio_start_gap_nsecs.is_some();
+    let queued_video_memory_limited = queued_video_memory_limit_reached(queued_video_frames);
     let decoded_video_ready = decoded_video_forward_nsecs.is_some_and(|duration| {
-        duration >= target_nsecs
-            && (initial_video_clock_until_delayed_audio
+        let memory_ready = queued_video_memory_limited
+            && duration >= duration_nsecs(QUEUED_VIDEO_MEMORY_MIN_DURATION);
+        (duration >= target_nsecs || memory_ready)
+            && (memory_ready
+                || initial_video_clock_until_delayed_audio
                 || video_first_audio_gap_reset
                 || delayed_audio_start_gap_nsecs.is_none_or(|gap| {
                     duration.saturating_sub(gap)
@@ -1748,6 +1753,59 @@ mod tests {
             idle: false,
             forward_bytes: 0,
         }
+    }
+
+    fn large_vulkan_video_window(count: u64) -> VecDeque<QueuedVideoFrame> {
+        (0..count)
+            .map(|index| {
+                let mut frame = crate::backend::ffmpeg::tests::test_vulkan_queued_video_frame(
+                    1_000_000_000 + index * 10_000_000,
+                );
+                frame.frame.size = RenderSize {
+                    width: 3840,
+                    height: 2160,
+                };
+                frame.duration_nsecs = 10_000_000;
+                frame.source_duration_nsecs = 10_000_000;
+                frame
+            })
+            .collect()
+    }
+
+    #[test]
+    fn memory_limited_decode_waterline_resumes_before_the_one_second_target() {
+        let limited = large_vulkan_video_window(25);
+        let waterline = playback_resume_waterline_with_target(
+            &limited,
+            &PendingStartAudio::default(),
+            1_000_000_000,
+            ready_demux_watermark(10_000_000_000),
+            1_000_000_000,
+            false,
+            PlaybackResumeWaterlineOptions::default(),
+        );
+        assert_eq!(
+            waterline.decoded_output.video_forward_nsecs,
+            Some(250_000_000)
+        );
+        assert!(waterline.decoded_output.video_ready);
+        assert!(waterline.ready());
+
+        let waiting = large_vulkan_video_window(24);
+        let waterline = playback_resume_waterline_with_target(
+            &waiting,
+            &PendingStartAudio::default(),
+            1_000_000_000,
+            ready_demux_watermark(10_000_000_000),
+            1_000_000_000,
+            false,
+            PlaybackResumeWaterlineOptions::default(),
+        );
+        assert_eq!(
+            waterline.decoded_output.video_forward_nsecs,
+            Some(240_000_000)
+        );
+        assert!(!waterline.decoded_output.video_ready);
     }
 
     #[test]

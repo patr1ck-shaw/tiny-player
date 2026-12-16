@@ -38,6 +38,7 @@ pub(crate) struct DanmakuComment {
 
 impl DanmakuComment {
     /// Visible window is `[time, time + travel)`; used to cull by position.
+    #[cfg(test)]
     pub(crate) fn is_active(&self, position_seconds: f64, travel_seconds: f64) -> bool {
         position_seconds >= self.time_seconds
             && position_seconds < self.time_seconds + travel_seconds
@@ -81,11 +82,33 @@ pub(crate) struct DanmakuTrack {
 
 impl DanmakuTrack {
     pub(crate) fn new(mut comments: Vec<DanmakuComment>, source_title: Option<String>) -> Self {
+        let served = comments.len();
+        let mut blank = 0usize;
+        let mut untimed = 0usize;
         comments.retain(|comment| {
-            !comment.text.trim().is_empty()
-                && comment.time_seconds.is_finite()
-                && comment.time_seconds >= 0.0
+            // Counted, not just dropped: the panel counts what survived, so a
+            // track whose records are all empty or all undated used to read as
+            // "loaded" while the layer stayed empty.
+            if comment.text.trim().is_empty() {
+                blank += 1;
+                return false;
+            }
+            if !comment.time_seconds.is_finite() || comment.time_seconds < 0.0 {
+                untimed += 1;
+                return false;
+            }
+            true
         });
+        if blank > 0 || untimed > 0 {
+            tracing::warn!(
+                target: "tiny_player::danmaku",
+                served,
+                kept = comments.len(),
+                blank,
+                untimed,
+                "danmaku track dropped records that cannot be drawn"
+            );
+        }
         comments.sort_by(|left, right| left.time_seconds.total_cmp(&right.time_seconds));
         Self {
             comments,

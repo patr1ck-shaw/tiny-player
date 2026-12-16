@@ -229,6 +229,17 @@ impl DanmakuRequest {
         format!("{kind}\u{1f}{argument}\u{1f}{}", self.api_token)
     }
 
+    /// Where one episode's comments live.
+    ///
+    /// Kept as its own function because the shape of this URL is load-bearing
+    /// and invisible: a `?duration=true` that looked like a harmless "also give
+    /// me the duration" hint made the service filter every comment away and
+    /// answer an empty list, which the overlay then painted as no comments at
+    /// all. A test pins the URL so it cannot grow a query string again.
+    pub(super) fn comment_url(&self, episode_id: i64) -> String {
+        self.endpoint(&format!("/api/v2/comment/{episode_id}"))
+    }
+
     /// Ask the service for every candidate of this title, best match first.
     ///
     /// Answers are cached, and a request for the same title that is already on
@@ -299,7 +310,10 @@ impl DanmakuRequest {
     /// One round trip: match the title, then fetch the best candidate.
     ///
     /// Both halves go through the cache, so a title that was looked at before
-    /// comes back without touching the network at all.
+    /// comes back without touching the network at all. The service ranks the
+    /// candidates, so its order is kept: when the best match has no comments,
+    /// the next candidate in that same order is tried, and the first one with
+    /// something to draw is loaded.
     pub(crate) fn load_with_matches(
         self,
         title: &str,
@@ -310,13 +324,28 @@ impl DanmakuRequest {
         }
         let matches = self.clone().search(file_name)?;
         // `search` already refuses an empty list, so the first entry exists.
-        let first = matches
-            .first()
-            .cloned()
-            .ok_or_else(|| anyhow!("弹幕匹配结果为空"))?;
-        let comments = Arc::unwrap_or_clone(self.comments_cached(first.episode_id)?);
-        let track =
-            DanmakuTrack::new(comments, Some(first.title)).with_episode_id(Some(first.episode_id));
+        let Some(first) = matches.first().cloned() else {
+            bail!("弹幕匹配结果为空");
+        };
+        for candidate in &matches {
+            let comments = Arc::unwrap_or_clone(self.comments_cached(candidate.episode_id)?);
+            if comments.is_empty() {
+                tracing::info!(
+                    target: "tiny_player::danmaku",
+                    episode_id = candidate.episode_id,
+                    "danmaku candidate has no comments; trying the next match"
+                );
+                continue;
+            }
+            let track = DanmakuTrack::new(comments, Some(candidate.title.clone()))
+                .with_episode_id(Some(candidate.episode_id));
+            return Ok((track, matches));
+        }
+        // Every candidate came back empty. Keep the candidate list and report
+        // the empty answer against the first match so the panel can say so and
+        // the user can still pick another row.
+        let track = DanmakuTrack::new(Vec::new(), Some(first.title))
+            .with_episode_id(Some(first.episode_id));
         Ok((track, matches))
     }
 
@@ -360,9 +389,12 @@ impl DanmakuRequest {
     }
 
     fn comments(&self, client: &Client, episode_id: i64) -> Result<Vec<DanmakuComment>> {
-        let url = self.endpoint(&format!(
-            "/api/v2/comment/{episode_id}?format=json&duration=true"
-        ));
+        // No `duration=true` here. On `danmu_api` that flag makes the service
+        // trim the list against the upstream episode's real duration, and when
+        // the upstream duration cannot be resolved it trims everything: the
+        // same episode answered `count: 44` without the flag and `count: 0`
+        // with it. The plain endpoint is the one the web UI itself calls.
+        let url = self.comment_url(episode_id);
         tracing::debug!(target: "tiny_player::danmaku", %url, episode_id, "loading danmaku comments");
         let response = client
             .get(&url)
@@ -377,7 +409,54 @@ impl DanmakuRequest {
             .get("comments")
             .and_then(Value::as_array)
             .ok_or_else(|| anyhow!("弹幕内容缺少 comments 字段"))?;
-        Ok(raw.iter().filter_map(parse_comment).collect())
+        // An empty list is an answer, not a failure, but it is the one answer
+        // whose reason lives only on the server side. Log it, then hand the
+        // empty list back: the automatic loader walks to the next candidate,
+        // while an explicit pick reports "this episode has no comments".
+        if raw.is_empty() {
+            let served = payload.get("count").and_then(Value::as_u64).unwrap_or(0);
+            tracing::warn!(
+                target: "tiny_player::danmaku",
+                %url,
+                episode_id,
+                served,
+                "danmaku service returned an empty comment list"
+            );
+            return Ok(Vec::new());
+        }
+        // An entry this parser cannot read is dropped by the panel's count as
+        // silently as it is dropped here, and "loaded 12923 comments, drew none"
+        // is exactly what a whole payload of unreadable records looks like. Count
+        // them and say so, so the panel's number and the parse result cannot
+        // disagree without a line in the log explaining why.
+        let mut skipped = 0usize;
+        let mut sample: Option<String> = None;
+        let parsed: Vec<_> = raw
+            .iter()
+            .filter_map(|entry| match parse_comment(entry) {
+                Some(comment) => Some(comment),
+                None => {
+                    skipped += 1;
+                    if sample.is_none() {
+                        let text = entry.to_string();
+                        sample = Some(text.chars().take(240).collect::<String>());
+                    }
+                    None
+                }
+            })
+            .collect();
+        if skipped > 0 {
+            tracing::warn!(
+                target: "tiny_player::danmaku",
+                episode_id,
+                served = raw.len(),
+                parsed = parsed.len(),
+                skipped,
+                sample = sample.as_deref().unwrap_or(""),
+                "danmaku comments the parser could not read"
+            );
+        }
+        Ok(parsed)
     }
 }
 
@@ -425,7 +504,7 @@ fn parse_match(entry: &Value) -> Option<DanmakuMatch> {
     })
 }
 
-fn parse_comment(entry: &Value) -> Option<DanmakuComment> {
+pub(super) fn parse_comment(entry: &Value) -> Option<DanmakuComment> {
     let (parameters, text) = match entry {
         Value::String(line) => {
             let mut parts = line.splitn(5, ',');
@@ -576,5 +655,83 @@ mod tests {
             parse_match(&entry).map(|matched| matched.source),
             Some("bilibili".to_string())
         );
+    }
+
+    fn cached_comments(comments: Vec<DanmakuComment>) -> CacheEntry {
+        CacheEntry::Comments(Arc::new(comments))
+    }
+
+    fn cached_match(episode_id: i64, title: &str) -> DanmakuMatch {
+        DanmakuMatch {
+            episode_id,
+            title: title.to_string(),
+            source: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_automatic_load_skips_candidates_without_comments() {
+        let request = DanmakuRequest::from_parts("http://danmaku.invalid", "");
+        let title = "Title - EP1";
+        let matches = vec![
+            cached_match(11, "Title - EP1"),
+            cached_match(12, "Title - EP2"),
+        ];
+        Cache::put(
+            request.key("match", title),
+            CacheEntry::Matches(matches.clone()),
+        );
+        Cache::put(request.key("comments", 11), cached_comments(Vec::new()));
+        Cache::put(
+            request.key("comments", 12),
+            cached_comments(vec![DanmakuComment {
+                time_seconds: 1.0,
+                text: Arc::from("hello"),
+                color: 0xffffff,
+                mode: DanmakuMode::Scroll,
+            }]),
+        );
+
+        let (track, returned) = request
+            .load_with_matches(title)
+            .expect("both halves are cached");
+
+        assert_eq!(
+            track.episode_id(),
+            Some(12),
+            "the first candidate was empty, so the next one is loaded"
+        );
+        assert_eq!(track.len(), 1);
+        assert_eq!(returned, matches, "the candidate list keeps its order");
+        Cache::clear();
+    }
+
+    #[test]
+    fn the_automatic_load_keeps_the_list_when_every_candidate_is_empty() {
+        let request = DanmakuRequest::from_parts("http://danmaku.invalid", "");
+        let title = "Title - EP1";
+        let matches = vec![
+            cached_match(11, "Title - EP1"),
+            cached_match(12, "Title - EP2"),
+        ];
+        Cache::put(
+            request.key("match", title),
+            CacheEntry::Matches(matches.clone()),
+        );
+        for candidate in &matches {
+            Cache::put(
+                request.key("comments", candidate.episode_id),
+                cached_comments(Vec::new()),
+            );
+        }
+
+        let (track, returned) = request
+            .load_with_matches(title)
+            .expect("an empty comment list is an answer, not an error");
+
+        assert!(track.is_empty());
+        assert_eq!(track.episode_id(), Some(11));
+        assert_eq!(returned, matches, "the list survives for the panel to show");
+        Cache::clear();
     }
 }

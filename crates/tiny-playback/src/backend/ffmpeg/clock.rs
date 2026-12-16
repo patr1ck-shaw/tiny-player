@@ -157,15 +157,40 @@ pub(super) fn queued_video_target_frames(
     DECODED_VIDEO_QUEUE_TARGET_FRAMES
 }
 
+pub(super) const QUEUED_VIDEO_MEMORY_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+// Never let a byte budget stop admission before we have enough timeline to
+// come out of a rebuffer at very high frame rates; 250 ms matches the start
+// prebuffer window.
+pub(super) const QUEUED_VIDEO_MEMORY_MIN_DURATION: Duration = Duration::from_millis(250);
+
+fn queued_video_memory_bytes(queued_video_frames: &VecDeque<QueuedVideoFrame>) -> usize {
+    queued_video_frames.iter().fold(0usize, |total, frame| {
+        total.saturating_add(frame.frame.byte_len())
+    })
+}
+
+pub(super) fn queued_video_memory_limit_reached(
+    queued_video_frames: &VecDeque<QueuedVideoFrame>,
+) -> bool {
+    if queued_video_frames.is_empty() {
+        return false;
+    }
+    queued_video_source_coverage_duration(queued_video_frames) >= QUEUED_VIDEO_MEMORY_MIN_DURATION
+        && queued_video_memory_bytes(queued_video_frames) >= QUEUED_VIDEO_MEMORY_BUDGET_BYTES
+}
+
 pub(super) fn queued_video_limit_reached(
     queued_video_frames: &VecDeque<QueuedVideoFrame>,
     needs_subtitle_prefetch: bool,
 ) -> bool {
-    !queued_video_frames.is_empty()
-        && (queued_video_source_coverage_duration(queued_video_frames)
-            >= queued_video_limit_duration(queued_video_frames, needs_subtitle_prefetch)
-            || queued_video_frames.len()
-                >= queued_video_limit_frames(queued_video_frames, needs_subtitle_prefetch))
+    if queued_video_frames.is_empty() {
+        return false;
+    }
+    queued_video_source_coverage_duration(queued_video_frames)
+        >= queued_video_limit_duration(queued_video_frames, needs_subtitle_prefetch)
+        || queued_video_frames.len()
+            >= queued_video_limit_frames(queued_video_frames, needs_subtitle_prefetch)
+        || queued_video_memory_limit_reached(queued_video_frames)
 }
 
 #[cfg(test)]

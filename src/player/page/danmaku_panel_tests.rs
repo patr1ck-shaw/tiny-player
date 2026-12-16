@@ -463,7 +463,7 @@ fn the_font_row_picks_a_family_without_typing(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_font_size_stepper_moves_two_pixels_per_press(cx: &mut TestAppContext) {
+fn the_font_size_stepper_moves_half_a_base_pixel_per_press(cx: &mut TestAppContext) {
     let (page, cx) = playback_window(cx);
     apply(&page, overlay_shown(), cx);
     open_panel(&page, cx);
@@ -479,7 +479,7 @@ fn the_font_size_stepper_moves_two_pixels_per_press(cx: &mut TestAppContext) {
             - (DEFAULT_FONT_SIZE_PX + FONT_SIZE_STEP_PX))
             .abs()
             < 1.0e-6,
-        "one press is one 2 px step, not a jump to the next preset"
+        "one press is one half-base-pixel step, not a jump to the next preset"
     );
     click(&page, "playback-danmaku-size-down", cx);
     click(&page, "playback-danmaku-size-down", cx);

@@ -6,9 +6,7 @@
 
 use super::subtitles::local_video_viewport_bounds;
 use super::*;
-use crate::danmaku::{
-    DanmakuMatch, DanmakuProbe, DanmakuSettings, client::DanmakuRequest, overlay, probe,
-};
+use crate::danmaku::{DanmakuMatch, DanmakuSettings, client::DanmakuRequest, overlay};
 use crate::effects::RequestToken;
 use gpui::AnyElement;
 use std::time::Instant;
@@ -75,16 +73,22 @@ impl PlaybackPage {
         }
         match result {
             Ok((track, matches)) => {
-                let selected = track.episode_id();
-                let needs_comments = track.is_empty() && !matches.is_empty();
-                self.danmaku.loaded(track);
-                self.danmaku.matches_loaded(matches, selected);
-                if needs_comments {
-                    // The service matched episodes but handed back no comments
-                    // for the playing one: load the first candidate so the
-                    // overlay has something to show.
-                    self.select_danmaku_index(0, cx);
-                    return;
+                if track.is_empty() {
+                    // Every candidate came back without comments. Keep the
+                    // list so the panel can still report the empty answer (and
+                    // offer the other candidates) instead of forgetting that
+                    // the match ever happened.
+                    let selected = track
+                        .episode_id()
+                        .or_else(|| matches.first().map(|entry| entry.episode_id));
+                    match selected {
+                        Some(selected) => self.danmaku.empty_selection(matches, selected),
+                        None => self.danmaku.failed("未匹配到弹幕剧集".into()),
+                    }
+                } else {
+                    let selected = track.episode_id();
+                    self.danmaku.loaded(track);
+                    self.danmaku.matches_loaded(matches, selected);
                 }
             }
             Err(error) => self.danmaku.failed(format!("{error:#}")),
@@ -259,6 +263,14 @@ impl PlaybackPage {
             tracing::warn!(target: "tiny_player::danmaku", episode_id, %error, "loading danmaku comments failed");
         }
         match result {
+            Ok(track) if track.is_empty() => {
+                // The service matched the episode but had nothing to say.
+                // `loaded_selection` with an empty track left `track =
+                // Some(empty)`, which the overlay paints as nothing while the
+                // panel claims a load finished: an empty answer has to look
+                // like an empty answer.
+                self.danmaku.empty_selection(candidates, episode_id);
+            }
             Ok(track) => self.danmaku.loaded_selection(candidates, episode_id, track),
             Err(error) => {
                 // Keep the candidates on a failed fetch: the user can retry
@@ -322,26 +334,36 @@ impl PlaybackPage {
     }
 
     /// Font size in pixels the overlay paints with right now: derived from the
-    /// fitted video height, falling back to the stored base size before the
-    /// first frame has been measured.
+    /// fitted video picture's height, falling back to the stored base size
+    /// before the first frame or source size has been measured.
     pub(super) fn danmaku_font_size(&self, cx: &gpui::App) -> f32 {
         let settings = DanmakuSettings::get(cx);
-        self.fitted_video_bounds()
-            .map(|bounds| {
-                settings.font_size(
-                    f32::from(bounds.size.height),
-                    crate::danmaku::overlay::device_scale(),
-                )
-            })
+        self.danmaku_font_height()
+            .map(|height| settings.font_size(height, crate::danmaku::overlay::device_scale()))
             .unwrap_or(settings.font_size_px)
     }
 
-    /// The letterboxed video rectangle inside the viewport, once measured.
-    fn fitted_video_bounds(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
-        let observed_video_bounds = self.presentation.frame.viewport_bounds?;
-        let video_bounds = local_video_viewport_bounds(observed_video_bounds);
-        let source_size = self.presentation.frame.source_size?;
-        aspect_fit_bounds(video_bounds, source_size)
+    /// Height of the fitted video picture in local player pixels.
+    ///
+    /// Danmaku rows span the whole player viewport, but their glyph size keeps
+    /// following the picture: letterbox bars add room for comments without
+    /// making the same window render a bigger font.
+    fn danmaku_font_height(&self) -> Option<f32> {
+        let viewport = self.danmaku_bounds()?;
+        let source = self.presentation.frame.source_size?;
+        Some(f32::from(aspect_fit_bounds(viewport, source)?.size.height))
+    }
+
+    /// The whole player viewport in local coordinates.
+    ///
+    /// Danmaku start at the top of the player, not at the top of the picture:
+    /// when the video is letterboxed the upper band is part of the player and
+    /// is where the first rows belong.
+    fn danmaku_bounds(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.presentation
+            .frame
+            .viewport_bounds
+            .map(local_video_viewport_bounds)
     }
 
     pub(super) fn render_danmaku_overlay(
@@ -349,9 +371,8 @@ impl PlaybackPage {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let frame = match self.danmaku_frame(cx) {
-            Some(frame) => frame,
-            None => return self.empty_danmaku_overlay(""),
+        let Some(frame) = self.danmaku_frame(cx) else {
+            return self.empty_danmaku_overlay("");
         };
         self.render_danmaku_frame(&frame, window, cx)
     }
@@ -366,14 +387,18 @@ impl PlaybackPage {
     ) -> AnyElement {
         let settings = DanmakuSettings::get(cx);
         // The scale is recorded before anything is measured or painted: the
-        // size, the outline and the snapped positions all read it, and a frame
-        // laid out at one scale and painted at another is exactly the resampled
-        // text this exists to avoid.
+        // size and the snapped positions all read it, and a frame laid out at
+        // one scale and painted at another is exactly the resampled text this
+        // exists to avoid.
         overlay::set_device_scale(window.scale_factor());
         match frame.bounds() {
-            Some(bounds) => {
-                overlay::render(bounds, &frame.placed, &settings, window.scale_factor())
-            }
+            Some(bounds) => overlay::render(
+                bounds,
+                &frame.placed,
+                &settings,
+                frame.font_size(),
+                window.scale_factor(),
+            ),
             None => self.empty_danmaku_overlay(frame.cadence()),
         }
     }
@@ -390,21 +415,6 @@ impl PlaybackPage {
         if !settings.overlay_visible() {
             return None;
         }
-        // The letterboxed video rectangle is what the overlay draws into, so a
-        // layer that paints nothing while the track is loaded has to say which
-        // rectangle it was told to paint into: a viewport that never measured,
-        // a source size that never arrived, or a fit that collapsed to nothing
-        // all leave the same empty picture.
-        probe::geometry(
-            self.presentation
-                .frame
-                .viewport_bounds
-                .map(|bounds| (f32::from(bounds.size.width), f32::from(bounds.size.height))),
-            self.presentation
-                .frame
-                .source_size
-                .map(|size| (size.width, size.height)),
-        );
         let paused = self.session.timeline().paused;
         // The overlay clock runs in real time, so it has to be told how many
         // playback seconds a real second covers. Without this a 2x playback left
@@ -412,8 +422,9 @@ impl PlaybackPage {
         // belong to was gone and the layer emptied out.
         let rate = self.session.controls_view().rate;
         let position = self.session.timeline().position?;
-        let bounds = self.fitted_video_bounds()?;
+        let bounds = self.danmaku_bounds()?;
         let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let font_size = self.danmaku_font_size(cx);
 
         // The clock lives in the page so every repaint advances the same one;
         // `RefCell` because a repaint only borrows the page immutably.
@@ -421,11 +432,10 @@ impl PlaybackPage {
         // The clock cannot see how much work a repaint is, only how often one
         // arrives: handing it what the last frame placed is what lets a heavy
         // stretch be told apart from a jittery one in the cadence readout.
-        let mut first_reason: Option<String> = None;
         let frame = self
             .danmaku
-            .with_plan(width, height, &settings, |track, plan| {
-                let frame = overlay::frame(
+            .with_plan(width, font_size, &settings, |track, plan| {
+                overlay::frame(
                     track,
                     plan,
                     &mut clock,
@@ -444,17 +454,10 @@ impl PlaybackPage {
                         }),
                     },
                     &settings,
-                );
-                // Why a loaded track can still paint nothing: one line per
-                // track, so the reason covers the comments that are on screen
-                // *now* rather than whichever one happened to be skipped first.
-                first_reason =
-                    probe::empty_reason(track, plan, frame.placed.len(), position, &settings);
-                frame
+                )
             })?;
         self.danmaku_placed.set(frame.placed.len());
         drop(clock);
-        DanmakuProbe::set(cx, first_reason);
         Some(frame.with_bounds(Some(bounds)))
     }
 

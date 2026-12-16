@@ -6144,7 +6144,7 @@ dependencies = [
 
 [[package]]
 name = "tiny-player"
-version = "0.1.36"
+version = "0.1.50"
 dependencies = [
  "anyhow",
  "ashpd",

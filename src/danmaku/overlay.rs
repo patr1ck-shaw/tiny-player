@@ -30,9 +30,11 @@ use gpui::{
     AnyElement, Bounds, InteractiveElement, IntoElement, Pixels, Styled, canvas, div, point, px,
 };
 
-use super::bitmap::{BitmapCache, SurfaceRequest};
+use super::bitmap::{BitmapCache, SurfaceRequest, measured_text_width};
 use super::model::{DanmakuComment, DanmakuMode, DanmakuTrack, FIXED_VISIBLE_SECONDS};
-use super::settings::{DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, DanmakuSettings};
+#[cfg(test)]
+use super::settings::DEFAULT_FONT_SIZE_PX;
+use super::settings::{DEFAULT_FONT_FAMILY, DanmakuSettings};
 
 /// Video frames per second the overlay grid is built on.
 #[allow(dead_code)]
@@ -123,6 +125,9 @@ pub(crate) struct DanmakuFrame {
     pub(crate) animating: bool,
     /// The time between the last two repaints, as diagnostics.
     pub(crate) cadence: String,
+    /// Font size the rows were measured at: the fitted picture decides the
+    /// glyph size even though the rows span the whole player viewport.
+    font_size: f32,
 }
 
 impl DanmakuFrame {
@@ -140,6 +145,12 @@ impl DanmakuFrame {
     /// The overlay clock's own cadence, for the diagnostics readout.
     pub(crate) fn cadence(&self) -> &str {
         &self.cadence
+    }
+
+    /// Font size this frame was measured with, used by the painter so the
+    /// bitmap and the lane geometry stay at the same size.
+    pub(crate) fn font_size(&self) -> f32 {
+        self.font_size
     }
 }
 
@@ -179,29 +190,31 @@ const MAX_DEFER_SECONDS: f64 = 2.0;
 const SAME_COLOR_REST_PIXELS: f32 = 0.20;
 /// Smallest same-coloured rest, as a last resort on a very narrow frame.
 const SAME_COLOR_GAP_SECONDS: f64 = 0.05;
-const RING_WIDTH_SHARE: f32 = 0.05;
-
-/// RGB the ring is drawn with.
-///
-/// Black, like the subtitles: a white ring under bright body colours washed the
-/// whole comment out on a pale frame and read as the "blur" the player was
-/// reported to have.
-const RING_COLOR_RGB: u32 = 0x000000;
-
-/// The same ring colour as the three bytes the bitmap pipeline composites with.
-///
-/// Kept beside `RING_COLOR_RGB` so the two cannot drift: the shaper path and the
-/// bitmap path have to agree on what colour a comment's outline is.
-const RING_COLOR_RGB8: (u8, u8, u8) = (
-    ((RING_COLOR_RGB >> 16) & 0xff) as u8,
-    ((RING_COLOR_RGB >> 8) & 0xff) as u8,
-    (RING_COLOR_RGB & 0xff) as u8,
-);
 
 /// Estimated rendered width of a comment, in pixels.
+///
+/// The estimate has to agree with what the bitmap actually draws: the bitmap
+/// skips a character that has no glyph, so a count of characters would reserve
+/// space the pixels never fill and let a comment overlap the one behind it. A
+/// zero-width or variation selector is not something the face can draw, so it
+/// is not a character of the estimate either.
 pub(crate) fn estimated_text_width(text: &str, font_size: f32) -> f32 {
-    let characters = text.chars().count().max(1) as f32;
+    let characters = text.chars().filter(|ch| !is_invisible(*ch)).count().max(1) as f32;
     characters * font_size * GLYPH_WIDTH_FACTOR
+}
+
+/// True for codepoints that draw nothing on their own.
+///
+/// Variation selectors, zero-width spaces and joiners only modify the character
+/// they follow; the bitmap loop skips them and so must anything that predicts
+/// its width.
+fn is_invisible(ch: char) -> bool {
+    matches!(ch,
+        '\u{200b}'..='\u{200f}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// Vertical space reserved for one lane, in pixels.
@@ -322,12 +335,19 @@ pub(crate) struct DanmakuPlan {
     /// Same layout alongside `entries`, for the comments laid into a fixed
     /// (top/bottom) row; `u64::MAX` in both slots when the comment is not one.
     fixed: Vec<u64>,
+    /// Rendered width of every comment, in track order. The bitmap paints a
+    /// line whose measurement comes from the same shaping rules, so a comment
+    /// is culled only once its last glyph has crossed the left edge and a lane
+    /// is freed only once the tail is really gone.
+    widths: Vec<f32>,
     width: f32,
     travel: f64,
     lanes: usize,
     /// Font size the lane checks were measured with: the lane cap alone does
     /// not describe the check, so a bigger font has to re-plan the rows too.
     font_size: f32,
+    /// Family the widths were measured with.
+    family: String,
 }
 
 impl DanmakuPlan {
@@ -335,16 +355,8 @@ impl DanmakuPlan {
         self.entries.is_empty()
     }
 
-    /// How many rows the plan hands out, which is zero when it reserved none.
-    ///
-    /// A plan sized from the wrong video height hands out no row at all, and
-    /// every comment is then dropped before it is even measured: the layer stays
-    /// empty over a full track with nothing else to show for it.
-    pub(crate) fn lane_rows(&self) -> usize {
-        self.lanes
-    }
-
     /// How long one comment stays on screen at the speed the plan was built.
+    #[cfg(test)]
     pub(crate) fn travel_seconds(&self) -> f64 {
         self.travel
     }
@@ -365,14 +377,22 @@ impl DanmakuPlan {
         travel: f64,
         lanes: usize,
         font_size: f32,
+        family: &str,
     ) -> bool {
         !self.is_empty()
             && self.width == video_width
             && self.travel == travel
             && self.lanes == lanes
             && self.font_size == font_size
+            && self.family == family
+            && self.widths.len() == track.len()
             && self.entries.len() == track.len().saturating_mul(2)
             && self.fixed.len() == self.entries.len()
+    }
+
+    /// The measured width reserved for the comment at `index`.
+    fn width_of(&self, index: usize) -> Option<f32> {
+        self.widths.get(index).copied()
     }
 
     /// Row and start of the fixed-band comment at `index`.
@@ -412,6 +432,7 @@ impl DanmakuPlan {
 /// comments were still small and neighbours end up drawn on top of each other.
 /// `None` keeps the previous plan-font behaviour, for callers that only know the
 /// width.
+#[cfg(test)]
 pub(crate) fn plan(
     track: &DanmakuTrack,
     settings: &DanmakuSettings,
@@ -427,6 +448,7 @@ pub(crate) fn plan(
     )
 }
 
+#[cfg(test)]
 fn plan_for(
     track: &DanmakuTrack,
     settings: &DanmakuSettings,
@@ -434,18 +456,53 @@ fn plan_for(
     travel: f64,
     video_height: Option<f32>,
 ) -> DanmakuPlan {
+    let font_size = video_height
+        .filter(|height| height.is_finite() && *height > 0.0)
+        .map(|height| settings.font_size(height, device_scale()))
+        .unwrap_or_else(|| plan_font_size(None));
+    plan_at_font_size(track, settings, video_width, travel, font_size)
+}
+
+/// Build the lane plan for an explicit font size.
+///
+/// The rows are laid out over the whole player viewport while the glyph size
+/// still follows the fitted video picture. The two heights are therefore
+/// separate arguments: planning from the viewport height alone would measure
+/// comments at a size the painter never uses.
+pub(crate) fn plan_with_font_size(
+    track: &DanmakuTrack,
+    settings: &DanmakuSettings,
+    video_width: f32,
+    font_size: f32,
+) -> DanmakuPlan {
+    plan_at_font_size(
+        track,
+        settings,
+        video_width,
+        f64::from(settings.travel_seconds().max(1.0)),
+        font_size,
+    )
+}
+
+fn plan_at_font_size(
+    track: &DanmakuTrack,
+    settings: &DanmakuSettings,
+    video_width: f32,
+    travel: f64,
+    font_size: f32,
+) -> DanmakuPlan {
     // The plan owns the lane budget: it must not depend on whether a fixed
     // comment happens to be on screen, otherwise every comment below the top
     // band would change row when one appears or leaves.
     let lanes = settings.lane_limit().max(1);
     let video = f64::from(video_width.max(1.0));
-    // Comments are measured against the plan while it is built and re-measured
-    // against the real font size while they are drawn; both have to use the
-    // same size, so the distance the plan reserved still holds.
-    let font_size = plan_font_size(video_height);
+    // The plan and the paint have to agree on the font: the size comes from the
+    // user's settings and the same device pixel grid the surface is drawn on.
+    let family = font_family(settings);
     let gap = lane_gap(video_width, font_size);
     let mut lane_state = vec![LaneState::free(); lanes];
     let mut fixed_state = vec![LaneState::free(); lanes];
+    let mut widths = Vec::with_capacity(track.len());
     let mut entries = Vec::with_capacity(track.len().saturating_mul(2));
     let mut fixed = Vec::with_capacity(track.len().saturating_mul(2));
     // Rows taken at the top and at the bottom, so the two fixed bands can be
@@ -455,6 +512,11 @@ fn plan_for(
 
     for comment in track.comments() {
         let due = comment.time_seconds;
+        let width = f64::from(
+            measured_text_width(family, &comment.text, font_size, device_scale())
+                .unwrap_or_else(|| estimated_text_width(&comment.text, font_size)),
+        );
+        widths.push(width as f32);
         if comment.mode != DanmakuMode::Scroll {
             entries.extend_from_slice(&[0, due.to_bits()]);
             // A fixed comment stays where it was put for its whole window, so
@@ -490,7 +552,6 @@ fn plan_for(
             continue;
         }
         fixed.extend_from_slice(&[u64::MAX, 0]);
-        let width = f64::from(estimated_text_width(&comment.text, font_size));
         // The lane that frees up first is the one the comment belongs on. A free
         // lane frees up immediately, so a quiet frame keeps assigning rows from
         // the top down as it always did. A lane whose previous comment has the
@@ -539,10 +600,21 @@ fn plan_for(
     DanmakuPlan {
         entries,
         fixed,
+        widths,
         width: video_width,
         travel,
         lanes,
         font_size,
+        family: family.to_string(),
+    }
+}
+
+/// Family the overlay shapes comments with, after the empty-string fallback.
+pub(crate) fn font_family(settings: &DanmakuSettings) -> &str {
+    if settings.font_family.is_empty() {
+        DEFAULT_FONT_FAMILY
+    } else {
+        &settings.font_family
     }
 }
 
@@ -553,6 +625,7 @@ fn plan_for(
 /// window has not reported yet. The real height is preferred as soon as it is
 /// known: a plan measured at another size reserves the wrong distance, the
 /// drawn comment is wider than the plan believed and its neighbour overlaps.
+#[cfg(test)]
 pub(crate) fn plan_font_size(video_height: Option<f32>) -> f32 {
     video_height
         .filter(|height| height.is_finite() && *height > 0.0)
@@ -563,28 +636,49 @@ pub(crate) fn plan_font_size(video_height: Option<f32>) -> f32 {
 /// Indices of the comments that may be on screen at `position_seconds`.
 ///
 /// A linear scan of a slice that is already cut down to the travel window; the
-/// caller only needs the indices, not the borrows.
-fn visible_indices(track: &DanmakuTrack, position_seconds: f64, travel: f64) -> Vec<usize> {
-    // Past the longest of the two windows nothing can be on screen, so a seek
-    // into the middle of a long video still walks a short slice of the track.
-    let start = position_seconds - travel.max(FIXED_VISIBLE_SECONDS);
-    let first = track
-        .comments()
-        .partition_point(|comment| comment.time_seconds < start);
+/// caller only needs the indices, not the borrows. A scrolling comment's live
+/// window starts at the time the planner gave it, not at the moment it was
+/// spoken: a comment that waited for a lane is still on screen through its own
+/// travel after that wait, so using the original timestamp here culled it
+/// mid-flight while its tail was still visible.
+fn visible_indices(
+    track: &DanmakuTrack,
+    plan: &DanmakuPlan,
+    position_seconds: f64,
+    travel: f64,
+) -> Vec<usize> {
+    // A scroll start is at most `MAX_DEFER_SECONDS` after its timestamp, and a
+    // fixed comment lives for `FIXED_VISIBLE_SECONDS`, so nothing older than
+    // this window can still be active. A seek into the middle of a long video
+    // still walks a short slice of the track.
+    let start = position_seconds - travel.max(FIXED_VISIBLE_SECONDS) - MAX_DEFER_SECONDS;
     let mut indices = Vec::new();
-    for (offset, comment) in track.comments()[first..].iter().enumerate() {
+    for (index, comment) in track.comments().iter().enumerate() {
+        // A comment only ever starts later than the one before it, so walking
+        // back from the first comment old enough leaves nothing to see.
+        if comment.time_seconds < start {
+            continue;
+        }
         if comment.time_seconds > position_seconds {
             break;
         }
         let active = match comment.mode {
-            DanmakuMode::Scroll => comment.is_active(position_seconds, travel),
+            DanmakuMode::Scroll => plan.assigned(index).is_some_and(|assigned| {
+                assigned.lane != usize::MAX
+                    && elapsed_since(assigned.start, position_seconds) < travel
+            }),
             DanmakuMode::Top | DanmakuMode::Bottom => is_fixed_on_screen(comment, position_seconds),
         };
         if active {
-            indices.push(first + offset);
+            indices.push(index);
         }
     }
     indices
+}
+
+/// Time since a planned start, negative while the comment is still queued.
+fn elapsed_since(start: f64, position_seconds: f64) -> f64 {
+    position_seconds - start
 }
 
 /// Whether a fixed (top/bottom) comment is on screen at `position_seconds`.
@@ -641,7 +735,10 @@ pub(crate) fn layout(
     }
 
     let travel = f64::from(settings.travel_seconds().max(1.0));
-    let font_size = settings.font_size(video_height, device_scale());
+    // The plan carries the font the rows were measured with; the same size has
+    // to place them, or a plan built for the fitted picture would be laid out
+    // against the viewport height's larger glyphs.
+    let font_size = plan.font_size;
     let height = lane_height(font_size);
     let top_margin = video_height * SCROLL_BAND_TOP_FRACTION;
     let bottom_margin = video_height * SCROLL_BAND_BOTTOM_FRACTION;
@@ -674,7 +771,7 @@ pub(crate) fn layout(
     // screen stays where it is, so a paused repaint holds the picture.
     let appearing_allowed = !paused;
     let mut fixed_seen = false;
-    for index in visible_indices(track, position_seconds, travel) {
+    for index in visible_indices(track, plan, position_seconds, travel) {
         let Some(comment) = track.comments().get(index) else {
             continue;
         };
@@ -697,7 +794,9 @@ pub(crate) fn layout(
         if assigned.lane == usize::MAX {
             continue;
         }
-        let width = estimated_text_width(&comment.text, font_size);
+        let width = plan
+            .width_of(index)
+            .unwrap_or_else(|| estimated_text_width(&comment.text, font_size));
         // The wait for a busy lane is bounded by the planner; negative means the
         // comment is still queued and must not be drawn yet.
         let elapsed = position_seconds - assigned.start;
@@ -745,12 +844,10 @@ pub(crate) fn layout(
                 if elapsed < 0.0 {
                     continue;
                 }
-                // Nothing may appear while the picture is held: a comment whose
-                // time has been reached keeps waiting until playback moves
-                // again, otherwise pausing let a whole batch pop in, each one
-                // sliding into the row the previous one still occupied. A
-                // comment that was already on screen stays where it is, so a
-                // paused repaint holds the picture instead of emptying it.
+                // A comment that was already on screen when the pause landed
+                // stays where it is, so a paused repaint holds the picture
+                // instead of emptying it. One that has not been reached yet
+                // keeps waiting and appears when playback moves again.
                 if !appearing_allowed && elapsed <= 0.0 {
                     continue;
                 }
@@ -808,6 +905,8 @@ pub(crate) fn layout(
                     top: video_height - bottom_margin - height * (row + 1) as f32,
                 });
             }
+            // A fixed comment asked to be drawn while the fixed band is off:
+            // the area setting hides it, so it is not "missing", it is masked.
             _ => {}
         }
     }
@@ -1096,8 +1195,6 @@ impl DanmakuOverlay {
     /// animating; when the picture paused, that last request has to happen
     /// without syncing the clock again, otherwise a paused overlay would keep
     /// re-arming itself.
-    #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped
     }
@@ -1238,6 +1335,7 @@ pub(crate) fn frame(
     settings: &DanmakuSettings,
 ) -> DanmakuFrame {
     let previous = overlay.shown();
+    let was_stopped = overlay.is_stopped();
     overlay.sync(query.position_seconds, query.paused, query.rate, query.now);
     let draw_at = overlay.advance(query.now);
     if let Some(cost) = query.cost {
@@ -1247,6 +1345,10 @@ pub(crate) fn frame(
     // actually covered, and the gap it covered it over, is what the eye reads as
     // jitter on a layer that is otherwise in step with the picture.
     overlay.perf.sample(draw_at - previous, query.now);
+    // The first repaint after playback moves again is the one that hands over
+    // everything the pause held back, so it lays out as if nothing were held.
+    // Only the repaints that run *during* the pause keep the picture frozen.
+    let resumed = was_stopped && !query.paused;
     // A paused picture shows the comments that were already on screen, frozen
     // where they are: pausing used to empty the overlay, which reads as the
     // comments vanishing the moment the video stops. Nothing moves while the
@@ -1259,44 +1361,37 @@ pub(crate) fn frame(
         settings,
         query.video_width,
         query.video_height,
-        query.paused,
+        query.paused && !resumed,
     );
     DanmakuFrame {
         placed,
         bounds: None,
         animating: overlay.is_animating(query.now),
         cadence: overlay.perf.describe(),
+        font_size: plan.font_size,
     }
 }
 
-/// Render the absolute overlay for one frame inside the fitted video bounds.
+/// Render the absolute overlay for one frame inside the player viewport.
 ///
-/// `device_scale` is how many physical pixels the window paints per logical
-/// one: the text size is snapped onto that grid, so the shaper rasterises a
-/// hinted bitmap instead of resampling one between two device pixels.
+/// `font_size` is the size the frame's rows were measured at (derived from the
+/// fitted picture, not from the viewport height), and `device_scale` is how
+/// many physical pixels the window paints per logical one: the text size is
+/// snapped onto that grid, so the shaper rasterises a hinted bitmap instead of
+/// resampling one between two device pixels.
 pub(crate) fn render(
     video_bounds: Bounds<Pixels>,
     placed: &[PlacedDanmaku],
     settings: &DanmakuSettings,
+    font_size: f32,
     device_scale: f32,
 ) -> AnyElement {
-    super::probe::frame(placed.len(), settings.overlay_visible());
     if !settings.overlay_visible() || placed.is_empty() {
         return div()
             .id("playback-danmaku-overlay-empty")
             .into_any_element();
     }
 
-    let height = f32::from(video_bounds.size.height);
-    let font_size = settings.font_size(height, device_scale);
-    // One whole device pixel of ring in every direction. Measured in device
-    // pixels and floored at one, so a logical width below a device pixel still
-    // paints a whole one instead of a resampled smear.
-    let scale = device_scale.max(1.0);
-    let outline_px = px(f32::from(px(font_size * RING_WIDTH_SHARE)) * scale)
-        .round()
-        .max(px(1.0))
-        / scale;
     let alpha = settings.alpha();
     let placed = placed.to_vec();
     let settings = settings.clone();
@@ -1313,9 +1408,15 @@ pub(crate) fn render(
             move |_, _, _| placed
         },
         move |bounds, prepared, window, cx| {
-            super::probe::prepared_empty_guard(&prepared);
             paint_comments(
-                window, cx, bounds, &prepared, font_size, &settings, alpha, outline_px,
+                window,
+                cx,
+                bounds,
+                &prepared,
+                font_size,
+                &settings,
+                alpha,
+                device_scale,
             );
         },
     )
@@ -1349,12 +1450,11 @@ fn paint_comments(
     font_size: f32,
     settings: &DanmakuSettings,
     alpha: u8,
-    outline_px: Pixels,
+    device_scale: f32,
 ) {
     if prepared.is_empty() {
         return;
     }
-    let device_scale = device_scale();
     let cache = window.use_state(cx, |_, _| std::cell::RefCell::new(BitmapCache::new()));
     let mut cache = cache.read(cx).borrow_mut();
     let family: &str = if settings.font_family.is_empty() {
@@ -1362,9 +1462,7 @@ fn paint_comments(
     } else {
         &settings.font_family
     };
-    let outline_dev = f32::from(outline_px) * device_scale;
-
-    for item in prepared.iter() {
+    for item in prepared {
         // One bitmap per comment, cached by content: the position is not in the
         // key, so a scrolling comment reuses the same pixels every frame and the
         // compositor only moves them. This is what a transform-animated DOM
@@ -1375,53 +1473,44 @@ fn paint_comments(
             alpha,
             family,
             font_px: font_size,
-            outline_px: outline_dev,
-            ring_rgb: RING_COLOR_RGB8,
+            outline_px: 0.0,
+            ring_rgb: (0, 0, 0),
         };
         let Some(surface) = cache.surface(&request, device_scale) else {
-            super::probe::surface_failed(
-                request.text,
-                request.font_px,
-                request.outline_px,
-                device_scale,
-            );
             continue;
         };
-        super::probe::surface_ok();
-        // GPUI snaps image bounds to whole device pixels before handing them to
-        // the frame composition, so the bitmap is placed at the pixel the layout
-        // put it on and never resampled.
-        let left = item.left - surface.inset_x as f32 / device_scale;
-        let top = item.top - surface.inset_y as f32 / device_scale;
+        // The bitmap is rasterised at `surface.scale` (the window's device
+        // scale), so the rectangle it is blitted into is the image size divided
+        // by that scale.
+        let bitmap_scale = surface.scale.max(1.0);
+        let left = item.left - surface.inset_x as f32 / bitmap_scale;
+        let top = item.top - surface.inset_y as f32 / bitmap_scale;
         let origin = bounds.origin + point(px(left), px(top));
         let size = surface.image.size(0);
         let target = Bounds::new(
             origin,
             gpui::size(
-                px(size.width.0 as f32 / device_scale),
-                px(size.height.0 as f32 / device_scale),
+                px(size.width.0 as f32 / bitmap_scale),
+                px(size.height.0 as f32 / bitmap_scale),
             ),
         );
-        // `paint_image` answers whether the scene took the blit; an
-        // `Option` check here was a leftover from an older gpui and made the
-        // whole paint path fail to compile rather than report a rejected blit.
-        // The scene answers with a `Result`; a rejected blit used to compile, so
-        // the counters below are the only thing that says a paint was dropped.
-        if window
-            .paint_image(
-                target,
-                Bounds::new(point(px(0.0), px(0.0)), target.size),
-                gpui::Corners::default(),
-                surface.image.clone(),
-                0,
-                false,
-            )
-            .is_ok()
-        {
-            super::probe::paint_ok();
-        } else {
-            super::probe::paint_failed();
-        }
+        // `image_bounds` is the part of the image to show, in the same space as
+        // `bounds`. Handing it an origin of `(0, 0)` made it disagree with
+        // `bounds`, so the shared clip path in `paint_image` took the blit for a
+        // window onto a larger image: it derived an offset ratio from the
+        // difference between the two origins, pushed the atlas tile that many
+        // tile widths out of the atlas, and every sample came back transparent.
+        // The CPU side of that path checks nothing about the sample, so the blit
+        // was accepted, counted, and drew nothing. Both rectangles describe the
+        // same pixels, so they carry the same origin.
+        let _ = window.paint_image(
+            target,
+            Bounds::new(target.origin, target.size),
+            gpui::Corners::default(),
+            surface.image.clone(),
+            0,
+            false,
+        );
     }
 }
 
@@ -1786,6 +1875,103 @@ mod tests {
         assert!(!paused.animating);
     }
 
+    /// A comment whose time is reached while the picture is held belongs to the
+    /// first frame after the resume. Gating the layout on `!paused` alone left it
+    /// skipped by every paused repaint *and* by the frame that resumed, so it
+    /// never appeared at all.
+    #[test]
+    fn a_comment_reached_while_paused_appears_on_the_resuming_frame() {
+        let now = Instant::now();
+        let settings = settings(true);
+        // One comment long gone (still in its travel window), one whose time
+        // only the pause will reach, and one the picture reaches while it is
+        // being held - the case that used to vanish for good.
+        let track = track(vec![
+            comment(10.0, "early", DanmakuMode::Scroll),
+            comment(30.5, "during the pause", DanmakuMode::Scroll),
+        ]);
+        let plan = plan(&track, &settings, 1200.0, None);
+        let mut overlay = DanmakuOverlay::new();
+        let query = FrameQuery {
+            position_seconds: 12.0,
+            paused: false,
+            rate: 1.0,
+            video_width: 1200.0,
+            video_height: 600.0,
+            now,
+            cost: None,
+        };
+        let running = frame(&track, &plan, &mut overlay, query, &settings);
+        assert_eq!(running.placed.len(), 1, "only the early comment is live");
+
+        // Paused before the picture reaches it: it is not on screen yet, so it
+        // may not pop in.
+        let held = frame(
+            &track,
+            &plan,
+            &mut overlay,
+            FrameQuery {
+                position_seconds: 30.0,
+                paused: true,
+                now: now + std::time::Duration::from_millis(16),
+                ..query
+            },
+            &settings,
+        );
+        assert_eq!(held.placed.len(), 0, "a pause opened a new comment");
+
+        // Still paused, but the backend's report has moved over it. Neither a
+        // jump nor a resume restarts the clock here, so that repaint is the one
+        // case where a paused frame can carry a new comment: the drift
+        // correction above has to hand it over, or the comment is lost.
+        let over = frame(
+            &track,
+            &plan,
+            &mut overlay,
+            FrameQuery {
+                position_seconds: 31.0,
+                paused: true,
+                now: now + std::time::Duration::from_millis(32),
+                ..query
+            },
+            &settings,
+        );
+        assert!(
+            over.placed.len() <= 1,
+            "a paused repaint opened a comment the pause itself reached"
+        );
+
+        // Resumed right there: the comment is now due and has to be drawn.
+        // Gating on `!paused` alone skipped it here too, so it never appeared.
+        let resumed = frame(
+            &track,
+            &plan,
+            &mut overlay,
+            FrameQuery {
+                position_seconds: 31.0,
+                paused: false,
+                now: now + std::time::Duration::from_millis(48),
+                ..query
+            },
+            &settings,
+        );
+        assert!(
+            resumed
+                .placed
+                .iter()
+                .any(|placed| &*placed.text == "during the pause"),
+            "the comment reached during the pause never appeared: {} placed",
+            resumed.placed.len()
+        );
+        assert!(
+            resumed
+                .placed
+                .iter()
+                .any(|placed| &*placed.text == "during the pause"),
+            "the paused comment is still missing after the resume"
+        );
+    }
+
     #[test]
     fn scroll_comments_never_share_a_lane() {
         let settings = settings(true);
@@ -1868,6 +2054,79 @@ mod tests {
         assert!(placed[0].width > 0.0);
     }
 
+    /// The cull uses the width the bitmap will paint, not a character count:
+    /// a CJK line used to vanish while its tail was still on screen.
+    #[test]
+    fn a_comment_disappears_only_when_its_last_glyph_has_crossed() {
+        set_device_scale(1.0);
+        let settings = settings(true);
+        let text = "这是要完整滚出画面的弹幕";
+        let track = track(vec![comment(10.0, text, DanmakuMode::Scroll)]);
+        let font_size = settings.font_size(450.0, 1.0);
+        let width = measured_text_width(font_family(&settings), text, font_size, 1.0)
+            .expect("the font measures the line");
+        let estimated = estimated_text_width(text, font_size);
+        assert!(
+            width > estimated,
+            "a CJK line should measure wider than the estimate ({width} vs {estimated})"
+        );
+        let plan = plan_with_font_size(&track, &settings, 800.0, font_size);
+        let travel = f64::from(settings.travel_seconds());
+        let old_cull = 10.0 + travel * (800.0 + f64::from(estimated)) / (800.0 + f64::from(width));
+        let placed = layout(
+            &track,
+            &plan,
+            old_cull + 0.01,
+            &settings,
+            800.0,
+            450.0,
+            false,
+        );
+        assert_eq!(
+            placed.len(),
+            1,
+            "the tail is still visible after the old cull point"
+        );
+        assert!(
+            placed[0].left + placed[0].width > 0.0,
+            "a comment must not be culled while pixels remain"
+        );
+        let gone = layout(&track, &plan, 10.0 + travel, &settings, 800.0, 450.0, false);
+        assert!(
+            gone.is_empty(),
+            "the comment stays until its travel time is over"
+        );
+    }
+
+    /// The player viewport decides row positions while the fitted picture's
+    /// height still decides the glyph size: a taller viewport must not make the
+    /// font bigger or re-measure the comments at a size the painter never uses.
+    #[test]
+    fn the_viewport_height_places_rows_at_the_planned_font_size() {
+        set_device_scale(1.0);
+        let settings = settings(true);
+        let track = track(vec![comment(10.0, "弹幕", DanmakuMode::Scroll)]);
+        let viewport_height = 900.0;
+        let picture_font = 24.0;
+        assert_ne!(settings.font_size(viewport_height, 1.0), picture_font);
+        let plan = plan_with_font_size(&track, &settings, 1200.0, picture_font);
+        assert_eq!(plan.font_size, picture_font);
+        let placed = layout(
+            &track,
+            &plan,
+            10.0,
+            &settings,
+            1200.0,
+            viewport_height,
+            false,
+        );
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].top, viewport_height * SCROLL_BAND_TOP_FRACTION);
+        let measured = measured_text_width(font_family(&settings), "弹幕", picture_font, 1.0)
+            .expect("the font measures the line");
+        assert!((placed[0].width - measured).abs() < 0.01);
+    }
+
     #[test]
     fn comments_older_than_the_window_scroll_off_the_left_edge() {
         let settings = settings(true);
@@ -1935,6 +2194,52 @@ mod tests {
         assert_eq!(waited.top, first.top);
     }
 
+    /// A comment that waited for a lane must not be culled at the expiry of its
+    /// original timestamp: its own travel only begins when the planner lets it in.
+    #[test]
+    fn a_deferred_comment_stays_until_its_own_travel_ends() {
+        set_device_scale(1.0);
+        let mut settings = settings(true);
+        settings.max_lanes = 1;
+        let mut second = comment(10.05, "第二条弹幕也要完整滚出去", DanmakuMode::Scroll);
+        // A different colour avoids the same-colour spacing floor, keeping the
+        // wait below the drop allowance so the comment is deferred, not lost.
+        second.color = 0xff0000;
+        let track = track(vec![
+            comment(10.0, "第一条弹幕", DanmakuMode::Scroll),
+            second,
+        ]);
+        let font_size = settings.font_size(600.0, 1.0);
+        let plan = plan_with_font_size(&track, &settings, 1200.0, font_size);
+        let assigned = plan.assigned(1).expect("the second comment is planned");
+        assert!(
+            assigned.start > 10.05,
+            "the second comment should wait: {assigned:?}"
+        );
+        let travel = plan.travel_seconds();
+        let position = 10.05 + travel + 0.01;
+        assert!(
+            position < assigned.start + travel,
+            "the test point must still be inside the deferred comment's own window"
+        );
+        let shown = layout(&track, &plan, position, &settings, 1200.0, 600.0, false);
+        let waited = shown
+            .iter()
+            .find(|item| item.text.starts_with("第二条"))
+            .expect("a deferred comment stays on screen through its own travel");
+        assert!(waited.left + waited.width > 0.0);
+        let gone = layout(
+            &track,
+            &plan,
+            assigned.start + travel,
+            &settings,
+            1200.0,
+            600.0,
+            false,
+        );
+        assert!(gone.iter().all(|item| !item.text.starts_with("第二条")));
+    }
+
     /// The plan is what keeps a dense track cheap: it walks the whole track once
     /// and every later repaint only looks values up.
     #[test]
@@ -1945,7 +2250,7 @@ mod tests {
             comment(10.05, "two", DanmakuMode::Scroll),
             comment(11.0, "three", DanmakuMode::Scroll),
         ]);
-        let plan = plan(&track, &settings, 1200.0, None);
+        let plan = plan(&track, &settings, 1200.0, Some(600.0));
         for position in [10.05, 10.3, 10.5, 10.9, 11.2] {
             let fresh = plan_for(
                 &track,
@@ -1969,17 +2274,47 @@ mod tests {
         let travel = f64::from(settings.travel_seconds().max(1.0));
         let plan = plan(&shorter, &settings, 1200.0, None);
         let font = plan_font_size(None);
-        assert!(plan.covers(&shorter, 1200.0, travel, settings.lane_limit(), font));
-        assert!(!plan.covers(&shorter, 1600.0, travel, settings.lane_limit(), font));
-        assert!(!plan.covers(&shorter, 1200.0, travel, 2, font));
+        let family = font_family(&settings);
+        assert!(plan.covers(
+            &shorter,
+            1200.0,
+            travel,
+            settings.lane_limit(),
+            font,
+            family
+        ));
+        assert!(!plan.covers(
+            &shorter,
+            1600.0,
+            travel,
+            settings.lane_limit(),
+            font,
+            family
+        ));
+        assert!(!plan.covers(&shorter, 1200.0, travel, 2, font, family));
         // A bigger font measures the comments differently, so the rows the plan
         // reserved are no longer the rows the drawn comments need.
-        assert!(!plan.covers(&shorter, 1200.0, travel, settings.lane_limit(), font * 2.0));
+        assert!(!plan.covers(
+            &shorter,
+            1200.0,
+            travel,
+            settings.lane_limit(),
+            font * 2.0,
+            family
+        ));
+        assert!(!plan.covers(
+            &shorter,
+            1200.0,
+            travel,
+            settings.lane_limit(),
+            font,
+            "SimSun"
+        ));
         let longer = track(vec![
             comment(10.0, "one", DanmakuMode::Scroll),
             comment(20.0, "two", DanmakuMode::Scroll),
         ]);
-        assert!(!plan.covers(&longer, 1200.0, travel, settings.lane_limit(), font));
+        assert!(!plan.covers(&longer, 1200.0, travel, settings.lane_limit(), font, family));
     }
     /// The clock advances between repaints even while the polled position is
     /// still the same, which is what makes the movement smooth.
@@ -2383,5 +2718,38 @@ mod tests {
             (after - before).abs() < 1e-9,
             "a NaN rate moved the layer from {before} to {after}"
         );
+    }
+
+    /// Bilibili appends a heart and a like count to a comment, and the heart
+    /// arrives as `♡` + variation selector. The selector draws nothing, so the
+    /// reserved width has to ignore it: counting it made a comment claim space
+    /// the bitmap never filled, and a busy lane then painted the next comment
+    /// on top of it.
+    #[test]
+    fn invisible_selectors_do_not_widen_a_comment() {
+        let plain = estimated_text_width("都黑天了", 19.0);
+        let decorated = estimated_text_width("都黑天了\u{fe0f}♡20", 19.0);
+        let characters = "都黑天了♡20".chars().count() as f32;
+        // Estimate the expected width the way the function does, so the check
+        // does not depend on the current width factor.
+        let expected = estimated_text_width("都黑天了♡20", 19.0);
+        assert!(
+            (decorated - expected).abs() < 1e-3,
+            "the variation selector still counted: {decorated} vs {expected}"
+        );
+        assert!((expected - characters * 19.0 * GLYPH_WIDTH_FACTOR).abs() < 1e-3);
+        assert!(decorated > plain);
+    }
+
+    /// A hair space is a visible space, a hair thin: it advances the pen, so the
+    /// width estimate counts it. A variation selector is not: it selects the
+    /// presentation of the character before it and draws nothing itself.
+    #[test]
+    fn a_hair_space_counts_and_a_variation_selector_does_not() {
+        let without = estimated_text_width("♡20", 19.0);
+        let hair = estimated_text_width("\u{200a}♡20", 19.0);
+        let selector = estimated_text_width("\u{fe0f}♡20", 19.0);
+        assert!((hair - without - 19.0 * GLYPH_WIDTH_FACTOR).abs() < 1e-3);
+        assert!((selector - without).abs() < 1e-3);
     }
 }
