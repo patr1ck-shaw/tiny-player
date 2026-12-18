@@ -114,6 +114,7 @@ impl PlaybackPage {
             ),
             danmaku_effects: Default::default(),
             danmaku_title,
+            danmaku_file_name: request.file_name,
             danmaku_query,
             danmaku_editor: None,
             danmaku_preview_font_size: None,

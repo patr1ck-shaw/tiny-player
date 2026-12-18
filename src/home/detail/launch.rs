@@ -92,6 +92,7 @@ impl HomeContent {
                 };
                 cx.emit(HomeContentEvent::OpenPlayback(Box::new(PlaybackRequest {
                     title: selected.title.into(),
+                    file_name: playback.file_name,
                     url: playback.url,
                     http_headers: playback.http_headers,
                     content_length: playback.content_length,

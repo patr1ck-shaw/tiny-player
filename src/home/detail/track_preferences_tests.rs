@@ -292,6 +292,7 @@ fn detail_subtitle_draft_moves_to_playback_request_without_persisting(cx: &mut T
                 http_headers: Vec::new(),
                 content_length: None,
                 play_session_id: None,
+                file_name: None,
             }),
             cx,
         );
@@ -793,6 +794,7 @@ fn changing_video_source_cancels_pending_playback_delivery_without_consuming_the
                 http_headers: Vec::new(),
                 content_length: None,
                 play_session_id: None,
+                file_name: None,
             }),
             cx,
         );

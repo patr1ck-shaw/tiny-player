@@ -28,6 +28,7 @@ pub(super) fn resolved() -> ResolvedQueuePlayback {
         source: ResolvedPlayback {
             item_id: "resolved-physical".into(),
             media_source_id: "resolved-source".into(),
+            file_name: None,
             url: "https://example.invalid/video".into(),
             http_headers: vec![("Synthetic".into(), "header".into())],
             content_length: Some(123),

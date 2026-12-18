@@ -273,6 +273,91 @@ impl DanmakuRequest {
         }
     }
 
+    /// Manually search episodes for a user-typed query.
+    ///
+    /// Unlike `search` (the automatic `/match` lookup, which uses the playback
+    /// file name and usually returns a single guess), this asks the episode
+    /// search endpoint and returns every candidate so the panel can let the
+    /// user correct a wrong match. Older services that only implement `/match`
+    /// still get a fallback attempt.
+    pub(crate) fn search_candidates(self, query: &str) -> Result<Vec<DanmakuMatch>> {
+        let query = query.trim();
+        if query.is_empty() {
+            bail!("请输入番剧名或关键词");
+        }
+        let key = self.key("search", query);
+        if let Some(cached) = Cache::get(&key).and_then(|entry| entry.matches()) {
+            return Ok(cached);
+        }
+        if let Some(matches) = Cache::wait_for(&key)?.and_then(|entry| entry.matches()) {
+            return Ok(matches);
+        }
+        let (anime_query, episode_hint) = split_search_query(query);
+        Cache::start(&key);
+        let result = self.run(REQUEST_TIMEOUT, |client| {
+            match self.search_episodes(client, &anime_query, episode_hint.as_deref()) {
+                Ok(matches) if !matches.is_empty() => Ok(matches),
+                Ok(_) => self
+                    .match_episodes(client, query)
+                    .map(|(matches, _)| matches),
+                Err(search_error) => {
+                    tracing::warn!(
+                        target: "tiny_player::danmaku",
+                        error = %search_error,
+                        "danmaku episode search failed; falling back to match"
+                    );
+                    match self.match_episodes(client, query) {
+                        Ok((matches, _)) => Ok(matches),
+                        Err(_) => Err(search_error),
+                    }
+                }
+            }
+        });
+        if let Ok(matches) = &result {
+            Cache::put(key.clone(), CacheEntry::Matches(matches.clone()));
+        }
+        Cache::finish(&key);
+        match result {
+            Ok(matches) if matches.is_empty() => bail!("未搜索到相关弹幕，请换个关键词重试"),
+            other => other,
+        }
+    }
+
+    /// `GET /api/v2/search/episodes` returns animes, each with its episodes.
+    fn search_episodes(
+        &self,
+        client: &Client,
+        anime: &str,
+        episode: Option<&str>,
+    ) -> Result<Vec<DanmakuMatch>> {
+        let url = self.endpoint("/api/v2/search/episodes");
+        tracing::debug!(
+            target: "tiny_player::danmaku",
+            %url,
+            anime,
+            episode,
+            "searching danmaku episodes"
+        );
+        let mut request = client.get(&url).query(&[("anime", anime)]);
+        if let Some(episode) = episode {
+            request = request.query(&[("episode", episode)]);
+        }
+        let response = request
+            .send()
+            .map_err(|error| send_failed(error, "搜索弹幕", &url))?;
+        if !response.status().is_success() {
+            tracing::warn!(
+                target: "tiny_player::danmaku",
+                %url,
+                status = %response.status(),
+                "searching danmaku episodes failed"
+            );
+            bail!("弹幕搜索返回 HTTP {}", response.status());
+        }
+        let payload = read_json(response, "弹幕搜索响应")?;
+        Ok(parse_search_episodes(&payload))
+    }
+
     /// Pull the comments of one explicit candidate.
     pub(crate) fn comments_for(self, matched: DanmakuMatch) -> Result<DanmakuTrack> {
         let episode_id = matched.episode_id;
@@ -458,6 +543,283 @@ impl DanmakuRequest {
         }
         Ok(parsed)
     }
+}
+
+/// Parse `search/episodes` payloads into the same candidate shape as `/match`.
+fn parse_search_episodes(payload: &Value) -> Vec<DanmakuMatch> {
+    let mut matches = Vec::new();
+    let Some(animes) = payload.get("animes").and_then(Value::as_array) else {
+        return matches;
+    };
+    for anime in animes {
+        let raw_anime_title = anime
+            .get("animeTitle")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let (anime_title, anime_source) = split_anime_source(raw_anime_title);
+        let type_source = source_from_entry(anime);
+        let Some(episodes) = anime.get("episodes").and_then(Value::as_array) else {
+            continue;
+        };
+        for episode in episodes {
+            let Some(episode_id) = episode.get("episodeId").and_then(Value::as_i64) else {
+                continue;
+            };
+            let raw_episode_title = episode
+                .get("episodeTitle")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let (episode_title, episode_source) = split_episode_source(raw_episode_title);
+            let source = episode_source
+                .or(anime_source.clone())
+                .or(type_source.clone())
+                .or_else(|| source_from_entry(episode))
+                .unwrap_or_default();
+            let title = match (anime_title.is_empty(), episode_title.is_empty()) {
+                (false, false) => format!("{anime_title} - {episode_title}"),
+                (false, true) => anime_title.clone(),
+                (true, false) => episode_title.to_string(),
+                (true, true) => episode_id.to_string(),
+            };
+            if matches
+                .iter()
+                .any(|matched: &DanmakuMatch| matched.episode_id == episode_id)
+            {
+                continue;
+            }
+            matches.push(DanmakuMatch {
+                episode_id,
+                title,
+                source,
+            });
+        }
+    }
+    matches
+}
+
+fn source_from_entry(entry: &Value) -> Option<String> {
+    ["type", "source", "sourceName"]
+        .iter()
+        .find_map(|key| entry.get(*key).and_then(Value::as_str))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            entry
+                .get("type")
+                .and_then(Value::as_i64)
+                .map(|kind| match kind {
+                    0 => "dandanplay".to_string(),
+                    other => other.to_string(),
+                })
+        })
+}
+
+fn split_anime_source(raw: &str) -> (String, Option<String>) {
+    if let Some(index) = raw.rfind("from ") {
+        let boundary = index == 0
+            || !raw[..index]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric());
+        if boundary {
+            let title = raw[..index].trim();
+            let source = raw[index + "from ".len()..].trim();
+            if !title.is_empty() && !source.is_empty() {
+                return (title.to_string(), Some(source.to_string()));
+            }
+        }
+    }
+    (raw.to_string(), None)
+}
+
+fn split_episode_source(raw: &str) -> (String, Option<String>) {
+    if let Some(rest) = raw.strip_prefix('【')
+        && let Some(end) = rest.find('】')
+    {
+        let source = rest[..end].trim();
+        let title = rest[end + '】'.len_utf8()..].trim();
+        if !source.is_empty() {
+            return (title.to_string(), Some(source.to_string()));
+        }
+    }
+    (raw.to_string(), None)
+}
+
+/// Split a manual query into the show keyword and an optional episode hint.
+///
+/// Supports `S02E05`, `EP05`, `E05`, `第5集`, and a trailing number separated
+/// by whitespace or `-`/`_`, e.g. `片名 01`. The display title format
+/// `Show S2E5: Episode Name` also yields the show name before the marker.
+fn split_search_query(query: &str) -> (String, Option<String>) {
+    let original = query.trim();
+    let mut text = original.to_string();
+    let mut episode = None;
+
+    if let Some((start, end, number)) = find_season_episode(&text) {
+        let rest = text[end..].trim_start();
+        if rest.starts_with(':') || rest.starts_with('：') {
+            text.truncate(start);
+        } else {
+            text.replace_range(start..end, " ");
+        }
+        episode = Some(normalize_episode_number(&number));
+    } else if let Some((start, end, number)) = find_chinese_episode(&text) {
+        text.replace_range(start..end, " ");
+        episode = Some(normalize_episode_number(&number));
+    } else if let Some((start, end, number)) = find_letter_episode(&text) {
+        text.replace_range(start..end, " ");
+        episode = Some(normalize_episode_number(&number));
+    } else if let Some((start, number)) = find_trailing_number(&text) {
+        text.truncate(start);
+        episode = Some(normalize_episode_number(&number));
+    }
+
+    let anime = text
+        .trim()
+        .trim_end_matches(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '-' | '_' | ':' | '：' | ',' | '，')
+        })
+        .trim()
+        .to_string();
+    if anime.is_empty() {
+        return (original.to_string(), None);
+    }
+    (anime, episode)
+}
+
+fn normalize_episode_number(number: &str) -> String {
+    let trimmed = number.trim_start_matches('0');
+    if trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn boundary_before(text: &str, index: usize) -> bool {
+    index == 0
+        || !text[..index]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric())
+}
+
+fn boundary_after(text: &str, index: usize) -> bool {
+    index == text.len()
+        || !text[index..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric())
+}
+
+fn find_season_episode(text: &str) -> Option<(usize, usize, String)> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if (bytes[i] == b's' || bytes[i] == b'S') && boundary_before(text, i) {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 {
+                let mut k = j;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && (bytes[k] == b'e' || bytes[k] == b'E') {
+                    let mut m = k + 1;
+                    while m < bytes.len() && bytes[m].is_ascii_digit() {
+                        m += 1;
+                    }
+                    if m > k + 1 && boundary_after(text, m) {
+                        return Some((i, m, text[k + 1..m].to_string()));
+                    }
+                }
+            }
+        }
+        i += text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+    None
+}
+
+fn find_chinese_episode(text: &str) -> Option<(usize, usize, String)> {
+    let bytes = text.as_bytes();
+    for (i, ch) in text.char_indices() {
+        if ch != '第' {
+            continue;
+        }
+        let mut j = i + ch.len_utf8();
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == start {
+            continue;
+        }
+        let number = text[start..j].to_string();
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let rest = &text[j..];
+        if let Some(suffix) = rest
+            .strip_prefix('话')
+            .or_else(|| rest.strip_prefix('集'))
+            .or_else(|| rest.strip_prefix('話'))
+        {
+            let marker_len = rest.len() - suffix.len();
+            return Some((i, j + marker_len, number));
+        }
+    }
+    None
+}
+
+fn find_letter_episode(text: &str) -> Option<(usize, usize, String)> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'e' | b'E') && boundary_before(text, i) {
+            let mut digits = i + 1;
+            if digits < bytes.len() && matches!(bytes[digits], b'p' | b'P') {
+                digits += 1;
+            }
+            let start = digits;
+            while digits < bytes.len() && bytes[digits].is_ascii_digit() {
+                digits += 1;
+            }
+            if digits > start && boundary_after(text, digits) {
+                return Some((i, digits, text[start..digits].to_string()));
+            }
+        }
+        i += text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+    None
+}
+
+fn find_trailing_number(text: &str) -> Option<(usize, String)> {
+    let trimmed = text.trim_end();
+    let bytes = trimmed.as_bytes();
+    let mut digit_start = bytes.len();
+    while digit_start > 0 && bytes[digit_start - 1].is_ascii_digit() {
+        digit_start -= 1;
+    }
+    if digit_start == bytes.len() || digit_start == 0 {
+        return None;
+    }
+    let before = &trimmed[..digit_start];
+    let last = before.chars().next_back()?;
+    if !(last.is_whitespace() || matches!(last, '-' | '_')) {
+        return None;
+    }
+    let prefix = before.trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, '-' | '_'));
+    if prefix.is_empty() {
+        return None;
+    }
+    Some((prefix.len(), trimmed[digit_start..].to_string()))
 }
 
 /// danmu_api returns either `{"p": "...", "m": "..."}` objects or
@@ -703,6 +1065,71 @@ mod tests {
         );
         assert_eq!(track.len(), 1);
         assert_eq!(returned, matches, "the candidate list keeps its order");
+        Cache::clear();
+    }
+
+    #[test]
+    fn splits_manual_search_queries_into_show_and_episode() {
+        for (query, show, episode) in [
+            ("进击的巨人 1", "进击的巨人", Some("1")),
+            ("进击的巨人 S02E05", "进击的巨人", Some("5")),
+            ("Series S2E5: Episode Name", "Series", Some("5")),
+            ("进击的巨人 第05集", "进击的巨人", Some("5")),
+            ("进击的巨人 - 01", "进击的巨人", Some("1")),
+            ("Episode E12", "Episode", Some("12")),
+            ("只搜标题", "只搜标题", None),
+            ("86", "86", None),
+        ] {
+            assert_eq!(
+                split_search_query(query),
+                (show.to_string(), episode.map(str::to_string)),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_episode_search_results_with_sources() {
+        let payload = json!({
+            "animes": [{
+                "animeTitle": "进击的巨人(最终季 完结篇 前篇)(2023)【电影】from renren",
+                "episodes": [
+                    { "episodeId": 11846, "episodeTitle": "【renren】 第01集" },
+                    { "episodeId": 11846, "episodeTitle": "duplicate" },
+                    { "episodeTitle": "no id" }
+                ]
+            }]
+        });
+        assert_eq!(
+            parse_search_episodes(&payload),
+            vec![DanmakuMatch {
+                episode_id: 11846,
+                title: "进击的巨人(最终季 完结篇 前篇)(2023)【电影】 - 第01集".into(),
+                source: "renren".into(),
+            }]
+        );
+
+        let fallback_source = json!({
+            "animes": [{
+                "animeTitle": "Title from bilibili",
+                "episodes": [{ "episodeId": 1, "episodeTitle": "EP1" }]
+            }]
+        });
+        let matches = parse_search_episodes(&fallback_source);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].title, "Title - EP1");
+        assert_eq!(matches[0].source, "bilibili");
+    }
+
+    #[test]
+    fn manual_search_reuses_cached_candidates() {
+        let request = DanmakuRequest::from_parts("http://danmaku.invalid", "");
+        let expected = vec![cached_match(1, "A - 01"), cached_match(2, "A - 02")];
+        Cache::put(
+            request.key("search", "Show 1"),
+            CacheEntry::Matches(expected.clone()),
+        );
+        assert_eq!(request.search_candidates("Show 1").unwrap(), expected);
         Cache::clear();
     }
 

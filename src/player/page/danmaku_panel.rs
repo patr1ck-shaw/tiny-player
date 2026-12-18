@@ -43,33 +43,23 @@ impl PlaybackPage {
             "playback-danmaku-toggle" => {
                 self.adjust_danmaku(DanmakuSettings::toggling_player_visible, cx);
             }
+            "playback-danmaku-bold" => {
+                self.adjust_danmaku(DanmakuSettings::toggling_bold, cx);
+            }
+            "playback-danmaku-outline" => {
+                self.adjust_danmaku(DanmakuSettings::toggling_outline, cx);
+            }
             _ => {}
         }
     }
 
     /// Search for the title typed into the panel.
     ///
-    /// Pressing search again on the words that are already playing is the one
-    /// thing a user does to make sure the overlay is right, so it must not undo
-    /// what it is looking at: the same title with a track (or a pick being
-    /// fetched) repaints instead of re-matching, and only a different title or
-    /// a failed match starts a request.
+    /// Manual search is the recovery path for a wrong automatic match, so it
+    /// always asks for candidates even when the text matches what is already
+    /// playing. Picking a candidate remains a separate click.
     pub(super) fn submit_danmaku_query(&mut self, cx: &mut Context<Self>) {
         let query = self.danmaku_query.trim().to_string();
-        let playing = query == self.danmaku_title.trim() || query == self.title.trim();
-        let settled = self.danmaku.track().is_some() || {
-            // A pick or a match on the wire is what "the same search" means:
-            // nothing about it changed, so there is nothing to fetch.
-            !self.danmaku.matches().is_empty()
-                && self.danmaku.error().is_none()
-                && self.danmaku.is_loading()
-        };
-        if playing && settled {
-            self.danmaku
-                .set_hint("这句标题已经载入，改标题才会重新搜索".into());
-            cx.notify();
-            return;
-        }
         self.search_danmaku(&query, cx);
     }
 
@@ -226,6 +216,8 @@ impl PlaybackPage {
                 cx,
             ))
             .child(self.render_font_row(&settings, cx))
+            .child(self.render_toggle_row("加粗", "playback-danmaku-bold", settings.bold, cx))
+            .child(self.render_toggle_row("描边", "playback-danmaku-outline", settings.outline, cx))
             .child(self.render_step_row(
                 "显示行数",
                 format!("{} 行", settings.lane_limit()),
@@ -272,7 +264,12 @@ impl PlaybackPage {
         let (message, warning) = if !settings.enabled {
             ("弹幕总开关未开启，请到 设置 → 弹幕 打开".to_string(), true)
         } else if self.danmaku.is_loading() {
-            ("正在匹配弹幕…".to_string(), false)
+            match self.danmaku.track() {
+                Some(track) if !track.is_empty() => {
+                    (format!("已载入 {} 条，正在搜索候选…", track.len()), false)
+                }
+                _ => ("正在匹配弹幕…".to_string(), false),
+            }
         } else if let Some(error) = self.danmaku.error() {
             (error.to_string(), true)
         } else if let Some(hint) = self.danmaku.hint() {
@@ -522,6 +519,34 @@ impl PlaybackPage {
                     )
                     .child(step_button(entity, theme, adjust, true)),
             )
+            .into_any_element()
+    }
+
+    /// One "label  ·  开/关" row for a boolean preference.
+    fn render_toggle_row(
+        &self,
+        label: &'static str,
+        id: &'static str,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = crate::theme::get(cx);
+        let entity = cx.entity();
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .text_xs()
+            .child(div().text_color(theme.muted_foreground).child(label))
+            .child(panel_button(
+                entity,
+                theme,
+                id,
+                if active { "开" } else { "关" },
+                active,
+                |_, _, _| {},
+            ))
             .into_any_element()
     }
 

@@ -120,6 +120,7 @@ impl PlaybackPage {
             ),
             danmaku_effects: Default::default(),
             danmaku_title: String::new(),
+            danmaku_file_name: None,
             danmaku_query: String::new(),
             danmaku_editor: None,
             danmaku_preview_font_size: None,

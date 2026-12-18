@@ -27,6 +27,7 @@ impl PlaybackSourceGateway for SourcePort {
             http_headers: Vec::new(),
             content_length: Some(123),
             play_session_id: Some("injected-session".into()),
+            file_name: None,
         })
     }
 

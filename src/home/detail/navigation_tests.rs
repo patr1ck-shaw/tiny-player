@@ -862,6 +862,7 @@ fn resume_restores_played_version_when_server_keeps_returning_group_id(cx: &mut 
                 http_headers: Vec::new(),
                 content_length: None,
                 play_session_id: None,
+                file_name: None,
             }),
             cx,
         );

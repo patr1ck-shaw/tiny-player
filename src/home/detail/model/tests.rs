@@ -100,6 +100,7 @@ fn media_item(id: &str, name: &str) -> MediaItem {
         parent_backdrop_image_tags: None,
         series_primary_image_tag: None,
         media_sources: None,
+        path: None,
         media_streams: None,
         people: None,
         studios: None,

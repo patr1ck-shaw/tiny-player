@@ -60,6 +60,7 @@ fn resolved() -> ResolvedPlayback {
         http_headers: vec![("X-Test".into(), "value".into())],
         content_length: Some(123),
         play_session_id: Some("session".into()),
+        file_name: None,
     }
 }
 fn begin(controller: &mut DetailController, gateway: &FakePlayback) -> DetailPlaybackCommand {

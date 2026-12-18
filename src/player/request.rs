@@ -37,6 +37,9 @@ impl fmt::Debug for EmbyPlaybackContext {
 #[derive(Clone)]
 pub struct PlaybackRequest {
     pub title: SharedString,
+    /// Server-side file basename used for danmaku matching, independent of the
+    /// user-facing display title.
+    pub file_name: Option<String>,
     pub url: String,
     pub http_headers: Vec<(String, String)>,
     pub content_length: Option<u64>,

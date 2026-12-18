@@ -16,11 +16,18 @@ impl PlaybackPage {
     pub(super) fn begin_danmaku_load(&mut self, cx: &mut Context<Self>) {
         let settings = DanmakuSettings::get(cx);
         let title = self.title.to_string();
-        // A playback event can ask for the same title several times in one
+        let source = self
+            .danmaku_file_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|file| !file.is_empty())
+            .unwrap_or(title.as_str())
+            .to_string();
+        // A playback event can ask for the same source several times in one
         // frame (load, resume, overlay re-shown). Restarting the HTTP round trip
         // on every one of those cancelled the request that was already running
         // and left the panel showing "正在匹配弹幕…" forever.
-        if self.danmaku.is_loading() && self.danmaku_title == title {
+        if self.danmaku.is_loading() && self.danmaku_title == source {
             return;
         }
         // A reload is about this title, so anything parked for another one (or
@@ -32,13 +39,13 @@ impl PlaybackPage {
         if !settings.enabled {
             return;
         }
-        if title.trim().is_empty() {
+        if source.trim().is_empty() {
             self.danmaku.failed("播放标题为空，无法匹配弹幕".into());
             return;
         }
         let api_base = settings.api_base.clone();
         let api_token = settings.api_token.clone();
-        self.danmaku_title = title.clone();
+        self.danmaku_title = source.clone();
         self.danmaku.begin_loading();
         // A reload keeps the candidates on screen while the request runs.
         self.danmaku.restore_matches(candidates, selected);
@@ -47,7 +54,7 @@ impl PlaybackPage {
         // runtime per client and refuses to build one inside an async context,
         // so the client is created by the job that is going to use it.
         let request = DanmakuRequest::from_parts(&api_base, &api_token);
-        let task = cx.background_spawn(async move { request.load_with_matches(&title) });
+        let task = cx.background_spawn(async move { request.load_with_matches(&source) });
         self.danmaku_effects
             .replace(cx.spawn(async move |page, cx| {
                 let result = task.await;
@@ -96,9 +103,15 @@ impl PlaybackPage {
         cx.notify();
     }
 
-    /// Re-run the match for a title the user typed in the player.
+    /// Search the service for a title the user typed in the player.
     pub(super) fn search_danmaku(&mut self, query: &str, cx: &mut Context<Self>) {
         let query = query.trim().to_string();
+        if query.is_empty() {
+            self.danmaku_query.clear();
+            self.danmaku.set_hint("请输入要搜索的关键词".into());
+            cx.notify();
+            return;
+        }
         // Typing runs on every keystroke: re-matching the same text restarts
         // the request that is already on the wire for it.
         if self.danmaku.is_loading() && self.danmaku_title == query {
@@ -111,23 +124,16 @@ impl PlaybackPage {
         // A new query describes a different match, so a parked track of the old
         // one must not come back when the overlay is shown again.
         self.danmaku.discard_parked();
-        if query.is_empty() {
-            self.danmaku.clear();
-            cx.notify();
-            return;
-        }
         let settings = DanmakuSettings::get(cx);
         let api_base = settings.api_base.clone();
         let api_token = settings.api_token.clone();
-        // The candidates are what the panel lists, so a re-run keeps them until
-        // the new answer arrives instead of blanking the list mid-search.
-        let candidates = self.danmaku.matches().to_vec();
-        self.danmaku.begin_loading();
-        self.danmaku.restore_matches(candidates, None);
+        // Searching only refreshes the candidate list. The track that is on
+        // screen keeps playing until the user picks a different candidate.
+        self.danmaku.begin_search();
         let token = self.danmaku_request.issue();
         // Built in the job, for the same reason as in `begin_danmaku_load`.
         let request = DanmakuRequest::from_parts(&api_base, &api_token);
-        let task = cx.background_spawn(async move { request.search(&query) });
+        let task = cx.background_spawn(async move { request.search_candidates(&query) });
         self.danmaku_effects
             .replace(cx.spawn(async move |page, cx| {
                 let result = task.await;
@@ -153,18 +159,11 @@ impl PlaybackPage {
         }
         match result {
             Ok(matches) => {
-                // A manual search only fills the candidate list. Picking a row
-                // is what fetches comments, so typing a title no longer
-                // silently replaces the comments the user is watching with the
-                // service's first guess. The overlay keeps playing whatever it
-                // was already showing; `matches_loaded` marks nothing as in
-                // use, which is what the panel reads as "no pick yet".
-                let had_comments = !self
-                    .danmaku
-                    .track()
-                    .map(|track| track.is_empty())
-                    .unwrap_or(false);
-                self.danmaku.matches_loaded(matches, None);
+                // A manual search only refreshes the candidate list. Picking a
+                // row is what fetches comments, so the overlay keeps playing
+                // whatever it was already showing.
+                let had_comments = self.danmaku.track().is_some_and(|track| !track.is_empty());
+                self.danmaku.search_loaded(matches);
                 if !had_comments {
                     // Nothing was on screen, so an empty overlay would look
                     // like a broken search: say what to do next instead.
@@ -172,7 +171,7 @@ impl PlaybackPage {
                         .set_hint("已匹配到候选，点一条开始加载弹幕".into());
                 }
             }
-            Err(error) => self.danmaku.failed(format!("{error:#}")),
+            Err(error) => self.danmaku.search_failed(format!("{error:#}")),
         }
         cx.notify();
     }
@@ -203,6 +202,10 @@ impl PlaybackPage {
     }
 
     fn load_danmaku_match(&mut self, matched: DanmakuMatch, cx: &mut Context<Self>) {
+        // Picking the candidate that is already on screen is not a reload.
+        if self.danmaku.track().and_then(|track| track.episode_id()) == Some(matched.episode_id) {
+            return;
+        }
         // The candidate list has to survive the loading transition: it is what
         // the user picks from, and it is also what restoring the panel after a
         // hide/show relies on. `begin_loading` clears it, so it is handed to

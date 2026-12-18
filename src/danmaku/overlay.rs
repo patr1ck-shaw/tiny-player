@@ -348,6 +348,8 @@ pub(crate) struct DanmakuPlan {
     font_size: f32,
     /// Family the widths were measured with.
     family: String,
+    /// Whether the widths were measured with the bold face.
+    bold: bool,
 }
 
 impl DanmakuPlan {
@@ -370,6 +372,7 @@ impl DanmakuPlan {
     /// and font size; when it does, the overlay reuses it instead of
     /// re-planning. A font size the plan was not built with means the rows were
     /// checked against widths that are no longer the ones on screen.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn covers(
         &self,
         track: &DanmakuTrack,
@@ -378,6 +381,7 @@ impl DanmakuPlan {
         lanes: usize,
         font_size: f32,
         family: &str,
+        bold: bool,
     ) -> bool {
         !self.is_empty()
             && self.width == video_width
@@ -385,6 +389,7 @@ impl DanmakuPlan {
             && self.lanes == lanes
             && self.font_size == font_size
             && self.family == family
+            && self.bold == bold
             && self.widths.len() == track.len()
             && self.entries.len() == track.len().saturating_mul(2)
             && self.fixed.len() == self.entries.len()
@@ -513,8 +518,14 @@ fn plan_at_font_size(
     for comment in track.comments() {
         let due = comment.time_seconds;
         let width = f64::from(
-            measured_text_width(family, &comment.text, font_size, device_scale())
-                .unwrap_or_else(|| estimated_text_width(&comment.text, font_size)),
+            measured_text_width(
+                family,
+                settings.bold,
+                &comment.text,
+                font_size,
+                device_scale(),
+            )
+            .unwrap_or_else(|| estimated_text_width(&comment.text, font_size)),
         );
         widths.push(width as f32);
         if comment.mode != DanmakuMode::Scroll {
@@ -606,6 +617,7 @@ fn plan_at_font_size(
         lanes,
         font_size,
         family: family.to_string(),
+        bold: settings.bold,
     }
 }
 
@@ -916,10 +928,11 @@ pub(crate) fn layout(
 /// The overlay's own clock: it turns polled playback positions into a smooth,
 /// monotonic draw position.
 ///
-/// The player polls the backend a few times per second, far below the rate the
-/// overlay repaints at. Every repaint therefore advances the clock by the time
-/// since the previous repaint, so the position is continuous and a poll only
-/// trims the small drift it found. Extrapolating a single poll instead left the
+/// The player polls the backend once per presented frame, still below the rate
+/// the overlay repaints at when the video runs under the display's refresh rate.
+/// Every repaint therefore advances the clock by the time since the previous
+/// repaint, so the position is continuous and a report only decides whether the
+/// clock is still on the picture. Extrapolating a single poll instead left the
 /// overlay frozen for the rest of every poll gap, which read as a low frame rate
 /// next to the video.
 #[derive(Clone, Debug)]
@@ -993,19 +1006,38 @@ impl DanmakuOverlay {
     /// Feed the freshly polled position; `paused` holds the clock still.
     ///
     /// The clock runs on real time; a poll only tells it where the picture
-    /// actually is. A steady poll therefore nudges the clock towards the report
-    /// by at most one frame's worth of movement, so a poll that arrives a little
-    /// behind or ahead is caught up over a handful of repaints instead of in one
-    /// visible hop. A seek, the first poll and a resume do restart it here,
-    /// because neither has anything in common with what was drawn a moment ago.
+    /// actually is. Between reports the repaints keep advancing it smoothly, and
+    /// a report that disagrees only by the repaint phase is left alone so it
+    /// cannot introduce a jog. A seek, the first poll, a resume or a large
+    /// disagreement does restart it here, because those have nothing in common
+    /// with what was drawn a moment ago. Calling this again with the same
+    /// report (the view does on every repaint) is a no-op.
     pub(crate) fn sync(&mut self, position: f64, paused: bool, rate: f64, now: Instant) {
         // A rate of zero, NaN or infinity is not a playback speed; keeping the
         // last good one is what stops a bad poll from freezing the layer.
-        self.rate = if rate.is_finite() && rate > 0.0 {
+        let next_rate = if rate.is_finite() && rate > 0.0 {
             rate
         } else {
             self.rate
         };
+        // The view calls this on every repaint, while the backend reports a
+        // position only when the picture moves (once per presented frame).
+        // Between two reports the same position arrives again and again; that
+        // is not a new poll. Treating it as one reset the clock to the
+        // still-current position on every repaint, leaving `advance` with only
+        // its first tiny step to add: the overlay stood still and jumped when
+        // the next real report landed, which read as staccato slow scrolling.
+        // Only a changed position, pause state or rate is a new poll.
+        if self.polled_at.is_some()
+            && position.is_finite()
+            && position >= 0.0
+            && position == self.polled_at_position
+            && paused == self.stopped
+            && (next_rate - self.rate).abs() <= f64::EPSILON
+        {
+            return;
+        }
+        self.rate = next_rate;
         if !position.is_finite() || position < 0.0 {
             return;
         }
@@ -1046,29 +1078,30 @@ impl DanmakuOverlay {
         // restarting the clock from it made every comment on screen teleport
         // the moment the video was paused.
         let resumed = self.stopped && !paused;
-        if first_poll || jumped || resumed {
+        let mut restart = first_poll || jumped || resumed;
+        if restart {
             // A seek, the first poll, or a playback that just resumed: restart
             // from here so the overlay never trails the picture.
             self.shown = position;
             self.after_poll = position;
             self.perf.seeks += u64::from(!first_poll);
         } else if !paused {
-            // The clock and the picture both moved since the last poll. They
-            // should have moved by the same amount: whatever they disagree by
-            // is drift, and giving it back one repaint at a time is what keeps
-            // the comments in step without ever jumping.
-            //
-            // The correction is clamped to one frame of movement so a poll that
-            // was badly late cannot yank the layer, and it is not applied while
-            // paused, where the picture is held and only the clock could move.
-            // The picture's report is where the picture actually is, so the
-            // layer belongs there: a correction clamped to one frame of movement
-            // left the rest of the distance unpaid, and a fast playback added a
-            // whole frame of debt on every poll until the layer was skipped and
-            // came up empty. What jumps is the drift, not the picture - no
-            // repaint draws past the position the poll reported.
-            let drift = position - self.shown;
-            self.shown += drift;
+            // The backend reports a new position for every presented frame,
+            // while the repaints between reports advance the clock on their own.
+            // Compare the report with where that clock will be on this repaint
+            // and leave normal sub-frame phase differences alone: snapping the
+            // layer to every report made the otherwise smooth walk land in
+            // uneven steps of a few milliseconds. Only a real discontinuity
+            // (a stall, or a clock that lost its pace) restarts from the report.
+            let elapsed = self.drawn_at.map_or(0.0, |drawn| {
+                now.saturating_duration_since(drawn).as_secs_f64() * self.rate
+            });
+            let drift = position - (self.shown + elapsed);
+            if drift.abs() > STEADY_TOLERANCE_SECONDS {
+                self.shown = position;
+                self.after_poll = position;
+                restart = true;
+            }
         }
         // A pause is a hold, not a jump: the position reported when playback
         // stopped can sit slightly behind what is already on screen, and the
@@ -1081,10 +1114,12 @@ impl DanmakuOverlay {
         self.polled_at_position = position;
         self.shown_at_poll = self.shown;
         self.polled_at = Some(now);
-        // The repaint that follows a poll is the frame that draws it, so it
-        // starts its real-time window from scratch rather than counting the gap
-        // since the previous repaint twice.
-        self.drawn_at = None;
+        // A repaint after a restart, seek or pause starts its real-time window
+        // from scratch. Between ordinary reports `drawn_at` stays untouched so
+        // the next repaint gets the full real-time gap it covers.
+        if restart || paused {
+            self.drawn_at = None;
+        }
         self.stopped = paused;
     }
 
@@ -1326,7 +1361,9 @@ pub(crate) struct FrameQuery {
 /// Build one repaint from the polled position.
 ///
 /// Syncs the draw clock, places the comments and says whether another frame is
-/// worth requesting while the backend presenter is idle.
+/// worth requesting while the backend presenter is idle. Safe to call on every
+/// repaint: `sync` ignores a repeated report and the clock keeps advancing
+/// between the backend's once-per-frame position reports.
 pub(crate) fn frame(
     track: &DanmakuTrack,
     plan: &DanmakuPlan,
@@ -1472,8 +1509,9 @@ fn paint_comments(
             color: item.color & 0xffffff,
             alpha,
             family,
+            bold: settings.bold,
             font_px: font_size,
-            outline_px: 0.0,
+            outline_px: settings.outline_px(font_size, device_scale),
             ring_rgb: (0, 0, 0),
         };
         let Some(surface) = cache.surface(&request, device_scale) else {
@@ -2063,8 +2101,9 @@ mod tests {
         let text = "这是要完整滚出画面的弹幕";
         let track = track(vec![comment(10.0, text, DanmakuMode::Scroll)]);
         let font_size = settings.font_size(450.0, 1.0);
-        let width = measured_text_width(font_family(&settings), text, font_size, 1.0)
-            .expect("the font measures the line");
+        let width =
+            measured_text_width(font_family(&settings), settings.bold, text, font_size, 1.0)
+                .expect("the font measures the line");
         let estimated = estimated_text_width(text, font_size);
         assert!(
             width > estimated,
@@ -2122,8 +2161,14 @@ mod tests {
         );
         assert_eq!(placed.len(), 1);
         assert_eq!(placed[0].top, viewport_height * SCROLL_BAND_TOP_FRACTION);
-        let measured = measured_text_width(font_family(&settings), "弹幕", picture_font, 1.0)
-            .expect("the font measures the line");
+        let measured = measured_text_width(
+            font_family(&settings),
+            settings.bold,
+            "弹幕",
+            picture_font,
+            1.0,
+        )
+        .expect("the font measures the line");
         assert!((placed[0].width - measured).abs() < 0.01);
     }
 
@@ -2275,13 +2320,15 @@ mod tests {
         let plan = plan(&shorter, &settings, 1200.0, None);
         let font = plan_font_size(None);
         let family = font_family(&settings);
+        let bold = settings.bold;
         assert!(plan.covers(
             &shorter,
             1200.0,
             travel,
             settings.lane_limit(),
             font,
-            family
+            family,
+            bold
         ));
         assert!(!plan.covers(
             &shorter,
@@ -2289,9 +2336,10 @@ mod tests {
             travel,
             settings.lane_limit(),
             font,
-            family
+            family,
+            bold
         ));
-        assert!(!plan.covers(&shorter, 1200.0, travel, 2, font, family));
+        assert!(!plan.covers(&shorter, 1200.0, travel, 2, font, family, bold));
         // A bigger font measures the comments differently, so the rows the plan
         // reserved are no longer the rows the drawn comments need.
         assert!(!plan.covers(
@@ -2300,7 +2348,8 @@ mod tests {
             travel,
             settings.lane_limit(),
             font * 2.0,
-            family
+            family,
+            bold
         ));
         assert!(!plan.covers(
             &shorter,
@@ -2308,13 +2357,31 @@ mod tests {
             travel,
             settings.lane_limit(),
             font,
-            "SimSun"
+            "SimSun",
+            bold
+        ));
+        assert!(!plan.covers(
+            &shorter,
+            1200.0,
+            travel,
+            settings.lane_limit(),
+            font,
+            family,
+            !bold
         ));
         let longer = track(vec![
             comment(10.0, "one", DanmakuMode::Scroll),
             comment(20.0, "two", DanmakuMode::Scroll),
         ]);
-        assert!(!plan.covers(&longer, 1200.0, travel, settings.lane_limit(), font, family));
+        assert!(!plan.covers(
+            &longer,
+            1200.0,
+            travel,
+            settings.lane_limit(),
+            font,
+            family,
+            bold
+        ));
     }
     /// The clock advances between repaints even while the polled position is
     /// still the same, which is what makes the movement smooth.
@@ -2343,6 +2410,36 @@ mod tests {
             (diff - 0.016667).abs() < 1e-3,
             "diff={diff} first={first} later={later}"
         );
+    }
+
+    /// The picture reports a new position only once per presented frame, but
+    /// the view repaints (and therefore calls `sync`) on every display frame.
+    /// Repeating the same report must leave the clock running between those
+    /// reports instead of pinning it to the reported position each repaint.
+    #[test]
+    fn repeated_reports_do_not_stop_the_clock_between_repaints() {
+        let now = Instant::now();
+        let mut overlay = DanmakuOverlay::new();
+        overlay.sync(0.0, false, 1.0, now);
+        let frame_gap = std::time::Duration::from_micros(16_667);
+        let mut previous = overlay.advance(now);
+        let mut reported = 0.0;
+        for frame in 1..=60u64 {
+            let at = now + frame_gap * frame as u32;
+            if frame % 3 == 0 {
+                reported += 3.0 * frame_gap.as_secs_f64();
+            }
+            overlay.sync(reported, false, 1.0, at);
+            let drawn = overlay.advance(at);
+            let step = drawn - previous;
+            assert!(
+                (step - frame_gap.as_secs_f64()).abs() < 1e-6,
+                "repaint {frame} moved {step}s instead of {:?} (previous {previous}, drawn {drawn})",
+                frame_gap
+            );
+            previous = drawn;
+        }
+        assert_eq!(overlay.perf.seeks, 0);
     }
 
     /// A frame that arrives a hair before the video's next frame time is drawn

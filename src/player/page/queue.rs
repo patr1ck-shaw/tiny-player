@@ -134,6 +134,7 @@ impl PlaybackPage {
                 cx.emit(PlaybackEvent::Replace {
                     request: Box::new(PlaybackRequest {
                         title: playback.title.into(),
+                        file_name: playback.source.file_name,
                         url: playback.source.url,
                         http_headers: playback.source.http_headers,
                         content_length: playback.source.content_length,

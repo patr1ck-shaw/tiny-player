@@ -28,6 +28,7 @@ impl PlaybackSourceGateway for FakeGateway {
             http_headers: vec![],
             content_length: Some(123),
             play_session_id: None,
+            file_name: None,
         })
     }
     fn subtitle_tracks(

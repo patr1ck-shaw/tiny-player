@@ -104,7 +104,15 @@ impl DanmakuState {
         let lanes = settings.lane_limit().max(1);
         let family = overlay::font_family(settings);
         let mut plan = self.plan.borrow_mut();
-        if !plan.covers(track, video_width, travel, lanes, font_size, family) {
+        if !plan.covers(
+            track,
+            video_width,
+            travel,
+            lanes,
+            font_size,
+            family,
+            settings.bold,
+        ) {
             *plan = overlay::plan_with_font_size(track, settings, video_width, font_size);
         }
         Some(draw(track, &plan))
@@ -230,6 +238,32 @@ impl DanmakuState {
         self.loading = true;
         self.matches.clear();
         self.selected = None;
+    }
+
+    /// Start a manual candidate search without touching the comments that are
+    /// already on screen. Only picking a different candidate reloads the track.
+    pub(crate) fn begin_search(&mut self) {
+        self.error = None;
+        self.hint = None;
+        self.loading = true;
+    }
+
+    /// A search answer keeps the current track and highlights it if the newly
+    /// returned candidates still contain that episode.
+    pub(crate) fn search_loaded(&mut self, matches: Vec<DanmakuMatch>) {
+        let current = self.track.as_ref().and_then(|track| track.episode_id());
+        self.selected = current.filter(|id| matches.iter().any(|entry| entry.episode_id == *id));
+        self.matches = matches;
+        self.error = None;
+        self.loading = false;
+    }
+
+    /// A failed search reports the error without clearing the loaded comments
+    /// or the candidates the user can still pick from.
+    pub(crate) fn search_failed(&mut self, error: String) {
+        self.error = Some(error);
+        self.hint = None;
+        self.loading = false;
     }
 
     /// Put the candidate list back after a transition that cleared it, so a
@@ -410,6 +444,69 @@ mod tests {
         state.set_hint("pick one".into());
         state.begin_loading();
         assert!(state.hint().is_none());
+    }
+    #[test]
+    fn searching_keeps_the_loaded_track_until_another_candidate_is_picked() {
+        let mut state = DanmakuState::default();
+        let first = DanmakuMatch {
+            episode_id: 11,
+            title: "A - 1".into(),
+            source: "dandanplay".into(),
+        };
+        let second = DanmakuMatch {
+            episode_id: 12,
+            title: "A - 2".into(),
+            source: "bilibili".into(),
+        };
+        let track = DanmakuTrack::new(
+            vec![crate::danmaku::model::DanmakuComment {
+                time_seconds: 1.0,
+                text: "hello".into(),
+                color: 0x00ff_ffff,
+                mode: crate::danmaku::model::DanmakuMode::Scroll,
+            }],
+            Some("A - 1".into()),
+        )
+        .with_episode_id(Some(11));
+        state.loaded_selection(vec![first.clone(), second.clone()], 11, track);
+
+        state.begin_search();
+        assert!(state.is_loading());
+        assert_eq!(state.track().and_then(|track| track.episode_id()), Some(11));
+        assert_eq!(state.matches().len(), 2);
+        assert_eq!(state.selected(), Some(11));
+
+        state.search_loaded(vec![first.clone(), second.clone()]);
+        assert!(!state.is_loading());
+        assert_eq!(state.track().and_then(|track| track.episode_id()), Some(11));
+        assert_eq!(
+            state.selected(),
+            Some(11),
+            "the playing candidate stays marked"
+        );
+
+        state.begin_search();
+        state.search_loaded(vec![second]);
+        assert!(
+            state.track().is_some(),
+            "a search answer must not replace the comments on screen"
+        );
+        assert_eq!(
+            state.selected(),
+            None,
+            "an unrelated candidate list must not mark a row as playing"
+        );
+
+        state.begin_search();
+        state.search_failed("boom".into());
+        assert!(
+            state.track().is_some(),
+            "a failed search keeps the comments"
+        );
+        assert_eq!(state.error(), Some("boom"));
+        assert_eq!(state.matches().len(), 1);
+        assert_eq!(state.selected(), None);
+        assert!(!state.is_loading());
     }
 }
 

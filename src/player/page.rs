@@ -154,6 +154,9 @@ pub struct PlaybackPage {
     /// Title of the danmaku request in flight, so a repeated load of the same
     /// title does not restart it.
     danmaku_title: String,
+    /// File basename the automatic match should send, when the playback source
+    /// provided one. Kept apart from the display title used by the UI.
+    danmaku_file_name: Option<String>,
     /// Title the user typed into the in-player danmaku search box.
     danmaku_query: String,
     /// The search editor handed to the danmaku panel, created lazily because

@@ -192,6 +192,12 @@ pub struct DanmakuSettings {
     /// CJK comments the way the magic os built-in danmaku does.
     #[serde(default = "default_font_family")]
     pub(crate) font_family: String,
+    /// Draw comments with the bold face of the selected family.
+    #[serde(default = "default_bold")]
+    pub(crate) bold: bool,
+    /// Draw a dark outline behind comment glyphs.
+    #[serde(default)]
+    pub(crate) outline: bool,
     #[serde(default)]
     pub(crate) area: DanmakuArea,
 }
@@ -216,6 +222,10 @@ fn default_font_family() -> String {
     DEFAULT_FONT_FAMILY.to_string()
 }
 
+fn default_bold() -> bool {
+    true
+}
+
 impl Default for DanmakuSettings {
     fn default() -> Self {
         Self {
@@ -230,6 +240,8 @@ impl Default for DanmakuSettings {
             max_lanes: DEFAULT_MAX_LANES,
             font_size_px: DEFAULT_FONT_SIZE_PX,
             font_family: default_font_family(),
+            bold: default_bold(),
+            outline: false,
             area: DanmakuArea::default(),
         }
     }
@@ -365,6 +377,35 @@ impl DanmakuSettings {
         self
     }
 
+    /// Flip the weight of the danmaku face between regular and bold.
+    pub(crate) fn toggling_bold(mut self) -> Self {
+        self.bold = !self.bold;
+        self
+    }
+
+    /// Flip the outline behind the danmaku glyphs.
+    pub(crate) fn toggling_outline(mut self) -> Self {
+        self.outline = !self.outline;
+        self
+    }
+
+    /// Outline (outer frame) width in device pixels for `font_size` at
+    /// `device_scale`, or zero when the outline is off. The width tracks the
+    /// glyph size so a larger comment keeps the same visual weight ratio.
+    pub(crate) fn outline_px(&self, font_size: f32, device_scale: f32) -> f32 {
+        if !self.outline {
+            return 0.0;
+        }
+        let scale = if device_scale.is_finite() && device_scale > 0.0 {
+            device_scale
+        } else {
+            1.0
+        };
+        (font_size * OUTLINE_WIDTH_SHARE * scale)
+            .round()
+            .clamp(1.0, MAX_OUTLINE_PX)
+    }
+
     /// Alpha byte applied to danmaku text.
     pub(crate) fn alpha(&self) -> u8 {
         self.opacity.alpha()
@@ -413,6 +454,15 @@ pub(crate) const DEFAULT_MAX_LANES: usize = 24;
 /// base pixel gives a finer ladder than the old whole pixel without letting a
 /// single press leave the snapped device-pixel grid in unusable gaps.
 pub(crate) const FONT_SIZE_STEP_PX: f32 = 0.5;
+/// Outline width as a share of the glyph size, before rounding to device pixels.
+///
+/// A thin outer frame like Excel's text outline: around one pixel wide at the
+/// default 22 px size on a 1x display. The frame is derived from the hinted
+/// body mask and painted only outside the glyph, so it follows the glyph's
+/// actual shape and keeps dense CJK counters open.
+pub(crate) const OUTLINE_WIDTH_SHARE: f32 = 0.05;
+/// Cap the outline so very large comments do not turn into black blocks.
+pub(crate) const MAX_OUTLINE_PX: f32 = 4.0;
 pub(crate) const MIN_FONT_SIZE_PX: f32 = 12.0;
 pub(crate) const MAX_FONT_SIZE_PX: f32 = 48.0;
 pub(crate) const DEFAULT_FONT_SIZE_PX: f32 = 22.0;
@@ -817,6 +867,23 @@ mod tests {
         assert!(settings.player_visible);
         assert_eq!(settings.max_lanes, DEFAULT_MAX_LANES);
         assert!((settings.font_size_px - DEFAULT_FONT_SIZE_PX).abs() < f32::EPSILON);
+        assert!(settings.bold);
+        assert!(!settings.outline);
+    }
+
+    #[test]
+    fn bold_and_outline_toggle_and_outline_width_follows_the_font_size() {
+        let settings = DanmakuSettings::default();
+        assert!(settings.bold);
+        assert!(!settings.outline);
+        assert_eq!(settings.outline_px(22.0, 1.0), 0.0);
+        let toggled = settings.clone().toggling_bold().toggling_outline();
+        assert!(!toggled.bold);
+        assert!(toggled.outline);
+        assert_eq!(toggled.outline_px(22.0, 1.0), 1.0);
+        assert_eq!(toggled.outline_px(22.0, 2.0), 2.0);
+        assert_eq!(toggled.outline_px(22.0, 0.0), 1.0);
+        assert_eq!(toggled.outline_px(44.0, 1.0), 2.0);
     }
 
     #[test]

@@ -36,6 +36,7 @@ impl PlaybackSourceGateway for Source {
             http_headers: vec![("Synthetic".into(), "header".into())],
             content_length: Some(123),
             play_session_id: Some("injected-session".into()),
+            file_name: None,
         })
     }
 

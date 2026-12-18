@@ -9,6 +9,10 @@ pub(crate) struct ResolvedPlayback {
     pub(crate) content_length: Option<u64>,
     pub(crate) media_source_id: String,
     pub(crate) play_session_id: Option<String>,
+    /// Basename of the server-side file, if the source exposes one. Danmaku
+    /// matching uses it instead of the display title because services index
+    /// episodes by release file name.
+    pub(crate) file_name: Option<String>,
 }
 
 pub(crate) trait PlaybackSourceGateway: Send + Sync {

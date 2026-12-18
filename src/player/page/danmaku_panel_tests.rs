@@ -491,3 +491,138 @@ fn the_font_size_stepper_moves_half_a_base_pixel_per_press(cx: &mut TestAppConte
         "two presses down land two steps below the default"
     );
 }
+
+#[gpui::test]
+fn searching_the_playing_title_still_starts_a_candidate_search(cx: &mut TestAppContext) {
+    let (page, cx) = playback_window(cx);
+    apply(&page, overlay_shown(), cx);
+    cx.update(|_, cx| {
+        page.update(cx, |page, cx| {
+            page.danmaku_title = page.title.to_string();
+            page.danmaku_query = page.title.to_string();
+            page.danmaku.matches_loaded(candidates(), Some(11));
+            page.submit_danmaku_query(cx);
+        });
+    });
+    page.read_with(cx, |page, _| {
+        assert!(
+            page.danmaku.is_loading(),
+            "a manual search on the playing title must not be swallowed"
+        );
+        assert_eq!(
+            page.danmaku.hint(),
+            None,
+            "the old 'edit the title to search' hint must not block recovery"
+        );
+    });
+}
+
+#[gpui::test]
+fn searching_keeps_the_loaded_comments_on_screen(cx: &mut TestAppContext) {
+    let (page, cx) = playback_window(cx);
+    apply(&page, overlay_shown(), cx);
+    let track = DanmakuTrack::new(comments(), Some("A - 2".into())).with_episode_id(Some(12));
+    cx.update(|_, cx| {
+        page.update(cx, |page, cx| {
+            page.danmaku_query = "A".into();
+            page.danmaku.loaded_selection(candidates(), 12, track);
+            page.submit_danmaku_query(cx);
+        });
+    });
+    page.read_with(cx, |page, _| {
+        assert!(page.danmaku.is_loading());
+        assert_eq!(
+            page.danmaku.track().map(DanmakuTrack::len),
+            Some(3),
+            "searching must not take the loaded comments off screen"
+        );
+        assert_eq!(
+            page.danmaku.track().and_then(DanmakuTrack::episode_id),
+            Some(12)
+        );
+        assert_eq!(page.danmaku.matches().len(), 3);
+        assert_eq!(
+            page.danmaku.selected(),
+            Some(12),
+            "the playing candidate stays marked while a search runs"
+        );
+    });
+}
+
+#[gpui::test]
+fn picking_the_already_loaded_candidate_does_not_reload_it(cx: &mut TestAppContext) {
+    let (page, cx) = playback_window(cx);
+    apply(&page, overlay_shown(), cx);
+    let track = DanmakuTrack::new(comments(), Some("A - 2".into())).with_episode_id(Some(12));
+    cx.update(|_, cx| {
+        page.update(cx, |page, cx| {
+            page.danmaku.loaded_selection(candidates(), 12, track);
+            page.select_danmaku_match(12, cx);
+        });
+    });
+    page.read_with(cx, |page, _| {
+        assert!(
+            !page.danmaku.is_loading(),
+            "the same candidate is already loaded"
+        );
+        assert_eq!(
+            page.danmaku.track().and_then(DanmakuTrack::episode_id),
+            Some(12)
+        );
+        assert_eq!(page.danmaku.matches().len(), 3);
+    });
+
+    cx.update(|_, cx| {
+        page.update(cx, |page, cx| page.select_danmaku_match(11, cx));
+    });
+    page.read_with(cx, |page, _| {
+        assert!(
+            page.danmaku.is_loading(),
+            "picking a different source reloads the comments"
+        );
+        assert!(page.danmaku.track().is_none());
+    });
+}
+
+#[gpui::test]
+fn automatic_matching_uses_the_real_file_name(cx: &mut TestAppContext) {
+    let (page, cx) = playback_window(cx);
+    apply(&page, overlay_shown(), cx);
+    cx.update(|_, cx| {
+        page.update(cx, |page, cx| {
+            page.title = "Series S1E5: Episode".into();
+            page.danmaku_file_name = Some("Series - S02E05 - 537.3M.strm".into());
+            page.begin_danmaku_load(cx);
+        });
+    });
+    page.read_with(cx, |page, _| {
+        assert!(page.danmaku.is_loading());
+        assert_eq!(
+            page.danmaku_title, "Series - S02E05 - 537.3M.strm",
+            "the matcher must receive the file name other players send"
+        );
+    });
+}
+
+#[gpui::test]
+fn bold_and_outline_buttons_flip_the_panel_settings(cx: &mut TestAppContext) {
+    let (page, cx) = playback_window(cx);
+    apply(&page, overlay_shown(), cx);
+    open_panel(&page, cx);
+    assert!(cx.debug_bounds("playback-danmaku-bold").is_some());
+    assert!(cx.debug_bounds("playback-danmaku-outline").is_some());
+    let initial = page.read_with(cx, |_, cx| DanmakuSettings::get(cx));
+    assert!(initial.bold, "bold starts on after the clarity pass");
+    assert!(!initial.outline, "outline starts off");
+
+    click(&page, "playback-danmaku-bold", cx);
+    assert!(
+        !page.read_with(cx, |_, cx| DanmakuSettings::get(cx).bold),
+        "the bold pill toggles the bold flag"
+    );
+    click(&page, "playback-danmaku-outline", cx);
+    assert!(
+        page.read_with(cx, |_, cx| DanmakuSettings::get(cx).outline),
+        "the outline pill toggles the outline flag"
+    );
+}

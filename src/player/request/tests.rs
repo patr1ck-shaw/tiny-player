@@ -13,6 +13,7 @@ fn playback_request_debug_redacts_urls_headers_and_credentials() {
     };
     let request = PlaybackRequest {
         title: "Episode".into(),
+        file_name: None,
         url: "https://example.com/video.mkv?api_key=secret-token".to_string(),
         http_headers: vec![("X-Emby-Token".to_string(), "secret-token".to_string())],
         content_length: Some(100),

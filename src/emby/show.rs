@@ -36,6 +36,24 @@ impl EmbyClient {
         )
     }
 
+    /// The file name of an item, used as the identity sent to the danmaku
+    /// matcher. List and episode endpoints omit `Path`, so the detail endpoint
+    /// has to be asked explicitly; the media source path is a stream URL.
+    #[instrument(skip(self, server), fields(server = %server.endpoint.display_url(), item_id = %item_id))]
+    pub fn media_file_name(&self, server: &CachedServer, item_id: &str) -> Result<Option<String>> {
+        validate_item_id(item_id)?;
+        let user_id = authenticated_user_id(server)?;
+        let mut url = api_url(&server.endpoint, &["Users", user_id, "Items", item_id])?;
+        url.query_pairs_mut().append_pair("Fields", "Path");
+        let item: MediaItem = self.send_authenticated_json_url(
+            server,
+            Method::GET,
+            url,
+            "解析 Emby 媒体详情响应失败",
+        )?;
+        Ok(item.file_name())
+    }
+
     #[instrument(skip(self, server), fields(server = %server.endpoint.display_url(), item_id = %item_id))]
     pub fn similar_items(&self, server: &CachedServer, item_id: &str) -> Result<UserItems> {
         validate_item_id(item_id)?;
@@ -172,6 +190,7 @@ pub struct MediaItem {
     pub parent_backdrop_image_tags: Option<Vec<String>>,
     pub series_primary_image_tag: Option<String>,
     pub media_sources: Option<Vec<MediaSource>>,
+    pub path: Option<String>,
     pub media_streams: Option<Vec<MediaStream>>,
     pub people: Option<Vec<MediaPerson>>,
     pub studios: Option<Vec<MediaStudio>>,
@@ -186,6 +205,15 @@ impl MediaItem {
             .and_then(|data| data.played_percentage)
             .filter(|percentage| percentage.is_finite())
             .map(|percentage| percentage.clamp(0.0, 100.0))
+    }
+
+    /// Basename of the item's real path, if the server returned one. The
+    /// danmaku matcher expects the name other players send (`Show - S02E05 -
+    /// 537.3M.strm`), not the app's composed display title.
+    pub fn file_name(&self) -> Option<String> {
+        let path = self.path.as_deref()?.trim().trim_end_matches(['/', '\\']);
+        let name = path.rsplit(['/', '\\']).next()?.trim();
+        (!name.is_empty()).then(|| name.to_string())
     }
 
     pub fn playback_position_ticks(&self) -> Option<u64> {
@@ -700,6 +728,35 @@ mod tests {
     }
 
     #[test]
+    fn file_name_uses_the_real_path_basename() {
+        for (path, expected) in [
+            (
+                "/media/library/Show - S02E05 - 537.3M.strm",
+                Some("Show - S02E05 - 537.3M.strm"),
+            ),
+            (r"C:\media\Show\S02E05.mkv", Some("S02E05.mkv")),
+            ("/media/library/  ", Some("library")),
+            ("/", None),
+            ("", None),
+        ] {
+            let item: MediaItem = serde_json::from_value(serde_json::json!({
+                "Id": "episode-1",
+                "Name": "Episode",
+                "Path": path,
+            }))
+            .unwrap();
+            assert_eq!(item.file_name().as_deref(), expected, "{path:?}");
+        }
+
+        let missing: MediaItem = serde_json::from_value(serde_json::json!({
+            "Id": "episode-1",
+            "Name": "Episode",
+        }))
+        .unwrap();
+        assert_eq!(missing.file_name(), None);
+    }
+
+    #[test]
     fn media_source_uses_version_item_id_for_playback() {
         for (item_id, expected) in [
             (Some("version-2160p"), "version-2160p"),
@@ -755,5 +812,6 @@ mod tests {
                 .show_episodes(&server, "series-1", Some(" "))
                 .is_err()
         );
+        assert!(client.media_file_name(&server, " ").is_err());
     }
 }
